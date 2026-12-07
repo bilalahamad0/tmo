@@ -11,6 +11,11 @@ The pipeline is:
 
 State for the current month is stored at ~/.tmo_state/bill_<YYYY-MM>.json.
 Any uncaught failure routes to send_failure_alert() and exits non-zero.
+
+If Chromium cannot be started (for example a machine cleanup deleted it),
+the run re-spins the whole pipeline after a pause: browser_setup only raises
+BrowserUnavailableError before any site is contacted, and completed stages
+are skipped from state, so a re-run cannot pay twice.
 """
 import glob
 import json
@@ -18,11 +23,13 @@ import os
 import re
 import subprocess
 import sys
+import time
 import traceback
 
 from pypdf import PdfReader
 from dotenv import load_dotenv
 
+import browser_setup
 import notify
 import sms_utils
 import state as state_mod
@@ -311,6 +318,63 @@ def _trigger_zelle(amount: float) -> dict:
     return result
 
 
+def _archive_bill_pdf(year_month: str, pdf_path: str) -> str:
+    """Keep the bill PDF in ~/.tmo_state/bills/; fall back to the original."""
+    try:
+        return state_mod.archive_pdf(year_month, pdf_path)
+    except OSError as e:
+        print(
+            f"Warning: could not archive the bill PDF ({e}); "
+            f"using {pdf_path}."
+        )
+        return pdf_path
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _run_with_respin(
+    year_month: str, explicit_pdf: str | None, force: bool = False
+) -> int:
+    """Run the pipeline, re-spinning it while Chromium cannot be started.
+
+    BrowserUnavailableError is raised only before a site is contacted (and
+    after any Zelle attempt marker was undone), so a full re-run is safe:
+    finished stages are skipped from state. Tunable with TMO_RESPIN_ATTEMPTS
+    (total runs, default 3) and TMO_RESPIN_DELAY_S (pause, default 300).
+    """
+    attempts = max(1, _env_int("TMO_RESPIN_ATTEMPTS", 3))
+    delay_s = max(0, _env_int("TMO_RESPIN_DELAY_S", 300))
+    error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return _run_pipeline(year_month, explicit_pdf, force=force)
+        except browser_setup.BrowserUnavailableError as e:
+            error = e
+            print(
+                f"Browser unavailable (attempt {attempt} of {attempts}): {e}"
+            )
+            if attempt < attempts:
+                print(f"Re-spinning the pipeline in {delay_s}s...")
+                time.sleep(delay_s)
+    notify.send_failure_alert(
+        "browser_unavailable",
+        f"Chromium could not be started in {attempts} attempts. No Zelle "
+        "payment was sent by this run (the browser never started) and the "
+        "run did not mark the month as attempted, so the next scheduled run "
+        "will try again.\n\n"
+        "To fix it now, on this machine:\n"
+        "  ./tmobile_env/bin/python browser_setup.py\n"
+        "  ./tmobile_env/bin/python app.py\n\n"
+        f"Last error:\n{error}",
+    )
+    return 4
+
+
 def _is_bill_available() -> bool:
     """Check if today is on or past the monthly bill availability date."""
     from datetime import datetime as _dt
@@ -407,12 +471,20 @@ def _run_pipeline(
             latest_bill = st["pdf_path"]
             print(f"Reusing PDF from state: {latest_bill}")
         else:
+            if st.get("pdf_path"):
+                print(
+                    f"Stored bill PDF {st['pdf_path']} is gone; "
+                    "downloading it again."
+                )
             print("Stage 1+2: Detecting new bill and downloading...")
+            browser_setup.ensure_chromium()
             from download_bill import download_tmobile_bill
 
-            result = download_tmobile_bill(
-                known_posted_date=st.get("bill_posted_date")
-            )
+            # Never pass the posted date already in state: this branch only
+            # runs when this month's PDF is missing, and a matching date makes
+            # download_bill return "not_new" without downloading, so the run
+            # would exit 0 every time without paying the bill.
+            result = download_tmobile_bill()
             if result["status"] == "not_new":
                 print("No new bill posted yet. Exiting cleanly.")
                 return 0
@@ -423,11 +495,11 @@ def _run_pipeline(
                     "download", err, [screenshot] if screenshot else []
                 )
                 return 2
-            latest_bill = result["pdf_path"]
+            latest_bill = _archive_bill_pdf(year_month, result["pdf_path"])
             st = state_mod.update_state(
                 year_month,
                 bill_posted_date=result.get("posted_date"),
-                pdf_path=result["pdf_path"],
+                pdf_path=latest_bill,
                 pdf_sha256=result["pdf_sha256"],
             )
 
@@ -518,6 +590,10 @@ def _run_pipeline(
         f"Stage 6: Triggering Zelle Payment of ${special_amount:.2f} "
         f"(live={zelle_live})..."
     )
+    # Check the browser BEFORE recording the attempt: once zelle_attempted_at
+    # is set, the safety gate blocks every later run until a human checks BoA.
+    browser_setup.ensure_chromium()
+    prior_attempt = st.get("zelle_attempted_at")
     # Only mark attempt for LIVE runs - dry-runs don't actually send and
     # shouldn't pollute the state file with false-positive 'attempted' flags.
     if zelle_live:
@@ -526,6 +602,24 @@ def _run_pipeline(
         )
     result = _trigger_zelle(special_amount)
     status = result.get("status")
+
+    if (
+        result.get("error_kind") == "browser_unavailable"
+        and result.get("payment_attempted") is False
+    ):
+        # zelle_pay's browser never started, so BoA was never contacted.
+        # Undo this run's attempt marker (restoring any earlier one, which a
+        # --force run may carry) so the month is not locked, then re-spin.
+        if zelle_live:
+            if prior_attempt:
+                state_mod.update_state(
+                    year_month, zelle_attempted_at=prior_attempt
+                )
+            else:
+                state_mod.clear_fields(year_month, "zelle_attempted_at")
+        raise browser_setup.BrowserUnavailableError(
+            result.get("error") or "zelle_pay could not start Chromium"
+        )
 
     if status == "dry_run":
         print(
@@ -716,7 +810,7 @@ def main() -> int:
                     "duplicate Zelle payment."
                 )
                 return 0
-            return _run_pipeline(year_month, explicit_pdf, force=force)
+            return _run_with_respin(year_month, explicit_pdf, force=force)
     except Exception as e:
         tb = traceback.format_exc()
         print(f"Pipeline crashed: {e}\n{tb}")

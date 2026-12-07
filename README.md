@@ -56,7 +56,8 @@ Each stage records its outcome to `~/.tmo_state/bill_<YYYY-MM>.json`. A re-run s
 | `zelle_pay.py` | BoA login + Zelle multi-step send + confirmation capture (Playwright) |
 | `notify.py` | SMTP helpers — bill summary, confirmation, failure-alert, 2FA-prompt emails |
 | `sms_utils.py` | macOS Messages chat.db reader — bill SMS detection + OTP auto-fill |
-| `state.py` | Atomic JSON state file at `~/.tmo_state/bill_<YYYY-MM>.json` |
+| `state.py` | Atomic JSON state file at `~/.tmo_state/bill_<YYYY-MM>.json`, plus the archived bill PDF in `~/.tmo_state/bills/` |
+| `browser_setup.py` | Keeps Chromium in `~/.tmo_playwright_browsers`, reinstalls it if a cleanup deletes it, and flags a browser that can't start so the run can retry safely |
 | `security_utils.py` | macOS Keychain helpers for sensitive credentials |
 | `auto_process.sh` | Thin shell entrypoint invoked by the LaunchAgent |
 | `com.example.tmobile_automation.plist` | LaunchAgent template (sed-substituted at install) |
@@ -243,7 +244,7 @@ Located at `~/.tmo_state/bill_<YYYY-MM>.json`. Stage progression:
 |---|---|
 | `bill_sms_date`, `bill_sms_balance` | Stage 0 — T-Mobile bill SMS detected |
 | `bill_posted_date` | Stage 1 — portal shows 'Bill posted MM/DD/YYYY' |
-| `pdf_path`, `pdf_sha256` | Stage 2 — PDF downloaded |
+| `pdf_path`, `pdf_sha256` | Stage 2 — PDF downloaded and copied to `~/.tmo_state/bills/bill_<YYYY-MM>.pdf` |
 | `parsed_total`, `special_amount` | Stage 3 — PDF parsed |
 | `summary_emailed_at` | Stage 4 — bill summary email sent |
 | `zelle_attempted_at` | Stage 6 — right before clicking Pay (live mode only) |
@@ -298,6 +299,14 @@ BoA renders `Edit Bilal Ahamad`, `Delete Bilal Ahamad`, and `Pay Bilal Ahamad` b
 
 ### Bill amount in email is wrong
 The parser computes the bill total as the sum of per-line charges + base account charge, not from a fragile "Totals" string in the PDF (T-Mobile bills have multiple sub-section "Totals" lines). The "Original Carrier Plan Bill" line uses `_extract_plan_total` which scans for `Plan ... $X.XX` patterns — falls back to computed total if absent.
+
+### "Chromium could not be started" (`browser_unavailable` alert, exit code 4)
+The Playwright browser was deleted (for example by a machine cleanup) and could not be reinstalled, or it would not start. The pipeline already tried to heal it: a preflight reinstall before each browser stage, a reinstall at launch, and up to `TMO_RESPIN_ATTEMPTS` (default 3) full re-runs, `TMO_RESPIN_DELAY_S` (default 300) seconds apart. The browser never started, so no Zelle payment was sent by that run and the month is not marked as attempted; the next scheduled run tries again. To fix it now:
+```bash
+./tmobile_env/bin/python browser_setup.py   # reinstalls Chromium into ~/.tmo_playwright_browsers
+./tmobile_env/bin/python app.py
+```
+If the install fails, check the network and free disk space (Chromium needs about 550 MB).
 
 ### LaunchAgent fires but does nothing
 Check `automation.log`. Common reasons:

@@ -4,6 +4,8 @@
   {"status": "sent_unconfirmed", "confirmation_id": null, "payment_sent": false, "screenshot": "...", "recipient_name": "..."}
   {"status": "dry_run", "screenshot": "..."}    # ZELLE_LIVE_SEND != "1"
   {"status": "error", "error": "...", "screenshot": "..."}
+  {"status": "error", "error": "...", "error_kind": "browser_unavailable",
+   "payment_attempted": false}   # Chromium never started; BoA not contacted
 
 "sent" means the payment went through - proven by a captured confirmation id
 AND/OR BoA's "Your payment is sent." banner. "sent_unconfirmed" means Pay was
@@ -546,17 +548,28 @@ def handle_boa_zelle(amount: str) -> dict:
     with sync_playwright() as p:
         # Persistent context: cookies/localStorage survive across runs so
         # BoA's "trust this device" eliminates MFA on subsequent runs.
-        context = browser_setup.launch_persistent_context(
-            p,
-            user_data_dir=BROWSER_PROFILE_DIR,
-            headless=False,
-            viewport={"width": 1440, "height": 900},
-            user_agent=(
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/122.0.0.0 Safari/537.36"
-            ),
-        )
+        try:
+            context = browser_setup.launch_persistent_context(
+                p,
+                user_data_dir=BROWSER_PROFILE_DIR,
+                headless=False,
+                viewport={"width": 1440, "height": 900},
+                user_agent=(
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/122.0.0.0 Safari/537.36"
+                ),
+            )
+        except browser_setup.BrowserUnavailableError as e:
+            # The browser never started, so Bank of America was never
+            # contacted: app.py may safely undo zelle_attempted_at and retry.
+            print(f"Browser unavailable; no payment attempted: {e}")
+            return {
+                "status": "error",
+                "error": str(e),
+                "error_kind": "browser_unavailable",
+                "payment_attempted": False,
+            }
         page = context.pages[0] if context.pages else context.new_page()
         Stealth().apply_stealth_sync(page)
 

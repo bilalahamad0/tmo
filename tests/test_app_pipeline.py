@@ -17,6 +17,7 @@ import pytest
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import app  # noqa: E402
+import browser_setup  # noqa: E402
 import download_bill  # noqa: E402
 import state as state_mod  # noqa: E402
 
@@ -74,6 +75,15 @@ def pipeline(monkeypatch, state_dir, fake_pdf, bill_data):
         }
     )
     monkeypatch.setattr(download_bill, "download_tmobile_bill", m.download)
+
+    # Browser preflight: never start a Playwright driver or download Chromium.
+    m.ensure_chromium = MagicMock(return_value="/fake/chromium")
+    monkeypatch.setattr(
+        app.browser_setup, "ensure_chromium", m.ensure_chromium
+    )
+    m.sleep = MagicMock()
+    monkeypatch.setattr(app.time, "sleep", m.sleep)
+    monkeypatch.setenv("TMO_RESPIN_DELAY_S", "0")
 
     monkeypatch.setenv("ZELLE_LIVE_SEND", "0")
 
@@ -225,7 +235,9 @@ def test_stage0_records_sms_then_downloads_and_proceeds(pipeline):
     st = _state()
     assert st["bill_sms_date"] == "2026-05-04"
     assert st["bill_sms_balance"] == pytest.approx(207.38)
-    assert st["pdf_path"] == pipeline.fake_pdf
+    # The PDF is archived into tmo's own state dir, not left in Downloads.
+    archived = state_mod.STATE_DIR / "bills" / f"bill_{YM}.pdf"
+    assert st["pdf_path"] == str(archived)
     assert st["pdf_sha256"] == "deadbeef"
 
 
@@ -617,3 +629,232 @@ def test_zelle_sent_banner_only_marks_paid(pipeline, monkeypatch):
     assert st["zelle_confirmed_at"]
     assert st.get("zelle_confirmation_id") is None
     assert "zelle_unconfirmed_at" not in st
+
+
+# --------------------------------------------------------------------------
+# Resilience: browser deleted by a machine cleanup, bill PDF deleted
+# --------------------------------------------------------------------------
+
+UNAVAILABLE = {
+    "status": "error",
+    "error": "Chromium failed to start after reinstalling",
+    "error_kind": "browser_unavailable",
+    "payment_attempted": False,
+}
+SENT = {
+    "status": "sent",
+    "confirmation_id": "CONF1",
+    "screenshot": "zelle_confirmation_x.png",
+    "recipient_name": "Real Recipient",
+}
+
+
+def test_preflight_runs_before_download_and_before_zelle(pipeline):
+    rc = app._run_pipeline(YM, explicit_pdf=None, force=False)
+
+    assert rc == 0
+    assert pipeline.ensure_chromium.call_count == 2
+
+
+def test_downloaded_pdf_survives_downloads_cleanup(pipeline):
+    """After a download the next run reuses tmo's archived copy even if the
+    original in ~/Downloads was deleted."""
+    assert app._run_pipeline(YM, explicit_pdf=None, force=False) == 0
+    os.remove(pipeline.fake_pdf)
+
+    assert app._run_pipeline(YM, explicit_pdf=None, force=False) == 0
+
+    pipeline.download.assert_called_once()
+    archived = _state()["pdf_path"]
+    assert os.path.exists(archived)
+    assert pipeline.parse_bill.call_args[0][0] == archived
+
+
+def test_archive_failure_falls_back_to_downloaded_path(pipeline, monkeypatch):
+    monkeypatch.setattr(
+        app.state_mod, "archive_pdf",
+        MagicMock(side_effect=OSError("disk full")),
+    )
+
+    assert app._run_pipeline(YM, explicit_pdf=None, force=False) == 0
+    assert _state()["pdf_path"] == pipeline.fake_pdf
+
+
+def test_missing_stored_pdf_downloads_again_instead_of_not_new(pipeline):
+    """A month whose stored PDF vanished must download it again and carry on.
+    Passing the stored posted date would make download_bill answer 'not_new'
+    and the run would exit 0 without ever paying."""
+    state_mod.save_state(
+        YM,
+        {
+            "pdf_path": "/gone/SummaryBill.pdf",
+            "bill_posted_date": "2026-05-04",
+        },
+    )
+
+    rc = app._run_pipeline(YM, explicit_pdf=None, force=False)
+
+    assert rc == 0
+    pipeline.download.assert_called_once_with()
+    pipeline.trigger_zelle.assert_called_once()
+
+
+def test_zelle_preflight_failure_never_marks_attempt(pipeline, monkeypatch):
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    pipeline.ensure_chromium.side_effect = (
+        browser_setup.BrowserUnavailableError("offline")
+    )
+
+    with pytest.raises(browser_setup.BrowserUnavailableError):
+        app._run_pipeline(YM, pipeline.fake_pdf, force=False)
+
+    pipeline.trigger_zelle.assert_not_called()
+    assert "zelle_attempted_at" not in _state()
+
+
+def test_zelle_browser_unavailable_rolls_back_attempt(pipeline, monkeypatch):
+    """zelle_pay's browser never started, so BoA was never contacted: the
+    attempt marker is undone, leaving the month retryable instead of locked
+    for manual review."""
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    pipeline.trigger_zelle.return_value = dict(UNAVAILABLE)
+
+    with pytest.raises(browser_setup.BrowserUnavailableError):
+        app._run_pipeline(YM, pipeline.fake_pdf, force=False)
+
+    st = _state()
+    assert "zelle_attempted_at" not in st
+    assert "zelle_confirmed_at" not in st
+    pipeline.send_failure.assert_not_called()
+
+    # The very next run passes the safety gate and pays.
+    pipeline.trigger_zelle.return_value = dict(SENT)
+    assert app._run_pipeline(YM, pipeline.fake_pdf, force=False) == 0
+    assert _state()["zelle_confirmed_at"]
+
+
+def test_zelle_browser_unavailable_restores_earlier_attempt(
+    pipeline, monkeypatch
+):
+    """Under --force a month may carry an attempt from an earlier run that
+    could have paid. Rolling back this run must restore it, not erase it."""
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    state_mod.save_state(YM, {"zelle_attempted_at": "2026-05-06T09:00:00"})
+    pipeline.trigger_zelle.return_value = dict(UNAVAILABLE)
+
+    with pytest.raises(browser_setup.BrowserUnavailableError):
+        app._run_pipeline(YM, pipeline.fake_pdf, force=True)
+
+    assert _state()["zelle_attempted_at"] == "2026-05-06T09:00:00"
+
+
+def test_dry_run_browser_unavailable_raises_without_state(pipeline):
+    pipeline.trigger_zelle.return_value = dict(UNAVAILABLE)
+
+    with pytest.raises(browser_setup.BrowserUnavailableError):
+        app._run_pipeline(YM, pipeline.fake_pdf, force=False)
+
+    assert "zelle_attempted_at" not in _state()
+
+
+def test_zelle_error_without_explicit_no_payment_keeps_attempt(
+    pipeline, monkeypatch
+):
+    """Only an explicit payment_attempted=False is trusted. Anything else
+    stays conservative: attempt kept, month blocked for manual review."""
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    result = dict(UNAVAILABLE)
+    del result["payment_attempted"]
+    pipeline.trigger_zelle.return_value = result
+
+    rc = app._run_pipeline(YM, pipeline.fake_pdf, force=False)
+
+    assert rc == 6
+    assert _state()["zelle_attempted_at"]
+    assert pipeline.send_failure.call_args[0][0] == "zelle_send"
+
+
+def test_respin_completes_payment_after_browser_recovers(
+    pipeline, monkeypatch
+):
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    pipeline.trigger_zelle.side_effect = [dict(UNAVAILABLE), dict(SENT)]
+
+    rc = app._run_with_respin(YM, pipeline.fake_pdf, force=False)
+
+    assert rc == 0
+    assert pipeline.trigger_zelle.call_count == 2
+    pipeline.send_summary.assert_called_once()  # not re-sent on re-spin
+    pipeline.send_confirmation.assert_called_once()
+    pipeline.send_failure.assert_not_called()
+    pipeline.sleep.assert_called_once_with(0)
+    st = _state()
+    assert st["zelle_confirmed_at"]
+    assert st["zelle_confirmation_id"] == "CONF1"
+
+
+def test_respin_recovers_when_download_browser_was_missing(pipeline):
+    pipeline.download.side_effect = [
+        browser_setup.BrowserUnavailableError("missing"),
+        pipeline.download.return_value,
+    ]
+
+    rc = app._run_with_respin(YM, explicit_pdf=None, force=False)
+
+    assert rc == 0
+    assert pipeline.download.call_count == 2
+    pipeline.trigger_zelle.assert_called_once()
+
+
+def test_respin_gives_up_with_classified_alert(monkeypatch, state_dir):
+    run = MagicMock(side_effect=browser_setup.BrowserUnavailableError("gone"))
+    monkeypatch.setattr(app, "_run_pipeline", run)
+    alert = MagicMock()
+    monkeypatch.setattr(app.notify, "send_failure_alert", alert)
+    sleep = MagicMock()
+    monkeypatch.setattr(app.time, "sleep", sleep)
+    monkeypatch.setenv("TMO_RESPIN_ATTEMPTS", "3")
+    monkeypatch.setenv("TMO_RESPIN_DELAY_S", "7")
+
+    rc = app._run_with_respin(YM, None, force=False)
+
+    assert rc == 4
+    assert run.call_count == 3
+    assert sleep.call_args_list == [((7,),), ((7,),)]
+    alert.assert_called_once()
+    stage, body = alert.call_args[0]
+    assert stage == "browser_unavailable"
+    assert "No Zelle payment was sent" in body
+    assert "browser_setup.py" in body
+    assert "gone" in body
+
+
+def test_respin_settings_fall_back_on_bad_values(monkeypatch, state_dir):
+    run = MagicMock(side_effect=browser_setup.BrowserUnavailableError("x"))
+    monkeypatch.setattr(app, "_run_pipeline", run)
+    monkeypatch.setattr(app.notify, "send_failure_alert", MagicMock())
+    sleep = MagicMock()
+    monkeypatch.setattr(app.time, "sleep", sleep)
+    monkeypatch.setenv("TMO_RESPIN_ATTEMPTS", "lots")
+    monkeypatch.setenv("TMO_RESPIN_DELAY_S", "-5")
+
+    assert app._run_with_respin(YM, None) == 4
+    assert run.call_count == 3
+    assert sleep.call_args_list == [((0,),), ((0,),)]
+
+
+def test_main_reports_browser_unavailable_not_pipeline_crash(
+    monkeypatch, state_dir
+):
+    monkeypatch.setattr(
+        app, "_run_pipeline",
+        MagicMock(side_effect=browser_setup.BrowserUnavailableError("gone")),
+    )
+    alert = MagicMock()
+    monkeypatch.setattr(app.notify, "send_failure_alert", alert)
+    monkeypatch.setattr(app.time, "sleep", MagicMock())
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+
+    assert app.main() == 4
+    alert.assert_called_once()
+    assert alert.call_args[0][0] == "browser_unavailable"

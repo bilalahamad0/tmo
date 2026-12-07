@@ -1,19 +1,23 @@
-"""Keep Playwright's Chromium where an unattended run can always find it.
+"""Make sure Playwright's Chromium is present before the pipeline needs it.
 
-Playwright's default browser directory is ~/Library/Caches/ms-playwright.
-macOS treats ~/Library/Caches as disposable, and on 2026-12-06 the Mac Mini's
-copy vanished (Playwright itself was unchanged), so every scheduled run
-crashed at launch with "Executable doesn't exist".
+The pipeline must not depend on anything a machine cleanup can delete. On
+2026-12-06 a cleanup of ~/Library/Caches (Playwright's default browser
+directory) on the Mac Mini made every scheduled run crash at launch with
+"Executable doesn't exist".
 
-Two guards:
-- configure_browsers_path() points Playwright at ~/.tmo_playwright_browsers,
-  outside Caches, unless PLAYWRIGHT_BROWSERS_PATH is already set. Call it
-  before sync_playwright() starts: the driver reads the variable at startup.
-- launch_persistent_context() reinstalls Chromium once and retries if the
-  executable is missing anyway (folder deleted, or a playwright upgrade that
-  expects a newer Chromium revision).
+Defences, from the outside in:
+- configure_browsers_path() keeps the browsers in ~/.tmo_playwright_browsers,
+  outside any cache folder, unless PLAYWRIGHT_BROWSERS_PATH is already set.
+  Call it before sync_playwright() starts: the driver reads it at startup.
+- ensure_chromium() is a preflight: it installs Chromium if it is missing.
+  app.py runs it before each browser stage.
+- launch_persistent_context() repeats that check at launch, in case the
+  browser was deleted after the preflight.
+- When Chromium still cannot be started, BrowserUnavailableError is raised.
+  It is only ever raised before any website is contacted, so callers know
+  nothing was downloaded or paid and can safely run the stage again.
 
-Run this file directly to install Chromium into that directory:
+Run this file directly to install Chromium into the configured directory:
     ./tmobile_env/bin/python browser_setup.py
 """
 import os
@@ -22,10 +26,20 @@ import subprocess  # nosec B404
 import sys
 
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import sync_playwright
 
 BROWSERS_PATH = os.path.expanduser("~/.tmo_playwright_browsers")
 MISSING_EXECUTABLE = "Executable doesn't exist"
 INSTALL_TIMEOUT_S = 900
+MANUAL_FIX = "./tmobile_env/bin/python browser_setup.py"
+
+
+class BrowserUnavailableError(RuntimeError):
+    """Chromium could not be installed or started.
+
+    Raised only before any website is contacted, so nothing was downloaded
+    or paid and the stage can be run again.
+    """
 
 
 def configure_browsers_path() -> str:
@@ -49,30 +63,62 @@ def install_chromium() -> None:
             cmd, capture_output=True, text=True, timeout=INSTALL_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired as e:
-        raise RuntimeError(
+        raise BrowserUnavailableError(
             f"Chromium install timed out after {INSTALL_TIMEOUT_S}s. "
-            "Install it by hand: ./tmobile_env/bin/python browser_setup.py"
+            f"Install it by hand: {MANUAL_FIX}"
         ) from e
     if result.returncode != 0:
         output = (result.stdout + result.stderr).strip()[-2000:]
-        raise RuntimeError(
+        raise BrowserUnavailableError(
             f"Chromium install failed (exit {result.returncode}). Install "
-            "it by hand: ./tmobile_env/bin/python browser_setup.py\n"
-            f"{output}"
+            f"it by hand: {MANUAL_FIX}\n{output}"
         )
     print("Chromium installed.")
 
 
+def _chromium_executable() -> str:
+    with sync_playwright() as p:
+        return p.chromium.executable_path
+
+
+def ensure_chromium() -> str:
+    """Preflight: install Chromium if missing. Returns its executable path."""
+    configure_browsers_path()
+    path = _chromium_executable()
+    if os.path.exists(path):
+        return path
+    print(f"Preflight: Chromium is missing at {path}.")
+    install_chromium()
+    if not os.path.exists(path):
+        raise BrowserUnavailableError(
+            f"Chromium is still missing at {path} after reinstalling. "
+            f"Install it by hand: {MANUAL_FIX}"
+        )
+    return path
+
+
 def launch_persistent_context(playwright, **kwargs):
-    """chromium.launch_persistent_context, self-healing a missing browser."""
+    """chromium.launch_persistent_context that heals a missing browser.
+
+    Any launch failure is re-raised as BrowserUnavailableError: the browser
+    never started, so no site was contacted.
+    """
     try:
         return playwright.chromium.launch_persistent_context(**kwargs)
     except PlaywrightError as e:
         if MISSING_EXECUTABLE not in str(e):
-            raise
+            raise BrowserUnavailableError(
+                f"Chromium failed to start: {e}"
+            ) from e
         print("Chromium is missing; reinstalling it before retrying.")
     install_chromium()
-    return playwright.chromium.launch_persistent_context(**kwargs)
+    try:
+        return playwright.chromium.launch_persistent_context(**kwargs)
+    except PlaywrightError as e:
+        raise BrowserUnavailableError(
+            f"Chromium failed to start after reinstalling: {e}. "
+            f"Install it by hand: {MANUAL_FIX}"
+        ) from e
 
 
 if __name__ == "__main__":

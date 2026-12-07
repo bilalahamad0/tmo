@@ -262,3 +262,55 @@ def test_edit_button_keywords_cover_destructive_actions():
     the recipient's name - lock the contract."""
     for kw in ("edit", "delete", "remove", "manage"):
         assert kw in zelle_pay.EDIT_BUTTON_KEYWORDS
+
+
+# --------------------------------------------------------------------------
+# Browser cannot start: report "no payment attempted" so app.py can retry
+# --------------------------------------------------------------------------
+
+def test_browser_unavailable_reports_no_payment_attempted(
+    monkeypatch, tmp_path
+):
+    """If Chromium cannot start, Bank of America was never contacted. The
+    result must say so explicitly: app.py only undoes zelle_attempted_at
+    (making the month retryable) on payment_attempted=False."""
+    import contextlib
+
+    import browser_setup
+
+    config = {
+        "BOA_USERNAME": "user",
+        "BOA_PASSWORD": "pass",
+        "ZELLE_RECIPIENT_NAME": "Real Recipient",
+        "ZELLE_AMOUNT_CAP": "300",
+    }
+    monkeypatch.setattr(
+        zelle_pay, "get_env_or_keychain", lambda env, svc: config.get(env)
+    )
+    monkeypatch.setattr(zelle_pay, "BROWSER_PROFILE_DIR", str(tmp_path / "p"))
+    # Restore PLAYWRIGHT_BROWSERS_PATH after configure_browsers_path() sets it.
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "placeholder")
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH")
+
+    @contextlib.contextmanager
+    def fake_sync_playwright():
+        yield MagicMock()
+
+    monkeypatch.setattr(zelle_pay, "sync_playwright", fake_sync_playwright)
+    monkeypatch.setattr(
+        zelle_pay.browser_setup,
+        "launch_persistent_context",
+        MagicMock(side_effect=browser_setup.BrowserUnavailableError("gone")),
+    )
+    stealth = MagicMock()
+    monkeypatch.setattr(zelle_pay, "Stealth", stealth)
+
+    result = zelle_pay.handle_boa_zelle("82.49")
+
+    assert result == {
+        "status": "error",
+        "error": "gone",
+        "error_kind": "browser_unavailable",
+        "payment_attempted": False,
+    }
+    stealth.assert_not_called()  # never got as far as a page

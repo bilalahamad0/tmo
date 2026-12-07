@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import json
 import os
+import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -111,6 +112,31 @@ def update_state(year_month: str, **fields) -> dict:
     state.update(fields)
     save_state(year_month, state)
     return state
+
+
+def clear_fields(year_month: str, *keys: str) -> dict:
+    """Remove keys from the state (missing keys are ignored). Returns it."""
+    state = load_state(year_month)
+    for key in keys:
+        state.pop(key, None)
+    save_state(year_month, state)
+    return state
+
+
+def archive_pdf(year_month: str, src: str) -> str:
+    """Copy the bill PDF into ~/.tmo_state/bills/ and return the copy's path.
+
+    ~/Downloads is a common target for machine cleanups. A run that resumes
+    after a failure reuses the stored PDF, so keep it in tmo's own directory
+    (0700, file 0600) rather than relying on Downloads surviving.
+    """
+    bills_dir = STATE_DIR / "bills"
+    bills_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(bills_dir, 0o700)
+    dest = bills_dir / f"bill_{year_month}.pdf"
+    shutil.copy2(src, dest)
+    os.chmod(dest, 0o600)
+    return str(dest)
 
 
 def current_year_month() -> str:

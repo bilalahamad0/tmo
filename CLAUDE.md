@@ -67,7 +67,15 @@ python3 -m venv tmobile_env
 
 **`download_bill.py`** uses a **persistent Playwright profile at `~/.tmo_browser_profile/`** so the "Trust this device" cookie survives ~30 days and most runs skip 2FA. `_dismiss_overlays()` handles OneTrust, the T-Mobile Privacy notice, and the MoEngage popup, in that order.
 
-**`browser_setup.py`** keeps Playwright's Chromium in `~/.tmo_playwright_browsers/` (via `PLAYWRIGHT_BROWSERS_PATH`) instead of the default `~/Library/Caches/ms-playwright`, which macOS can purge — that killed every run on 2026-12-06/07. Both browser launches go through `browser_setup.launch_persistent_context()`, which on "Executable doesn't exist" runs `playwright install --force chromium` once and retries. Call `configure_browsers_path()` before `sync_playwright()` starts: the driver reads the variable at startup.
+**`browser_setup.py`** — the pipeline must not depend on anything a machine cleanup can delete. On 2026-12-06 a cleanup of `~/Library/Caches` on the Mini (Playwright's default browser dir) crashed every run. Layers, outermost first:
+- Chromium lives in `~/.tmo_playwright_browsers/` (`configure_browsers_path()` sets `PLAYWRIGHT_BROWSERS_PATH`; call it before `sync_playwright()` starts, the driver reads it at startup).
+- `ensure_chromium()` preflight reinstalls a missing browser; `app.py` runs it before Stage 1+2 and before Stage 6.
+- `launch_persistent_context()` heals again at launch (`playwright install --force chromium`, then one retry) in case the browser was deleted after the preflight.
+- If Chromium still cannot start, `BrowserUnavailableError` is raised. It is only ever raised **before any site is contacted**, which is what makes the next two steps safe.
+- `zelle_pay.py` turns it into `{"error_kind": "browser_unavailable", "payment_attempted": false}`; `app.py` then undoes this run's `zelle_attempted_at` (restoring an earlier one under `--force`) so the month is **not** locked for manual review. Any other Zelle error keeps the marker.
+- `app._run_with_respin()` re-runs the whole pipeline on `BrowserUnavailableError` (`TMO_RESPIN_ATTEMPTS`, default 3 runs; `TMO_RESPIN_DELAY_S`, default 300) under the same month lock; finished stages are skipped from state. If every attempt fails it sends a `browser_unavailable` alert and exits **4**; the next scheduled run tries again.
+
+The downloaded bill PDF is copied to `~/.tmo_state/bills/bill_<YYYY-MM>.pdf` (`state.archive_pdf`) and `pdf_path` points there, so a cleanup of `~/Downloads` can't strand a resumed run. If the stored PDF is gone anyway, Stage 1+2 downloads it again **without** `known_posted_date` — passing it makes `download_bill` answer `not_new`, and the run would exit 0 every time without paying.
 
 **`sms_utils.py`** reads `chat.db` via sqlite3 directly (AppleScript is unreliable on Big Sur+). On Big Sur+ some messages have a NULL `text` column and the body lives in a binary `attributedBody` blob — `_decode_attributed_body()` extracts the longest printable-ASCII run as a heuristic.
 
@@ -81,7 +89,7 @@ python3 -m venv tmobile_env
 
 - **Full Disk Access (FDA)** must be granted to whatever process spawns Python — `Terminal.app` for manual runs, `/sbin/launchd` for scheduled runs. Without FDA, `chat.db` raises "unable to open database file" and Stage 0 silently reports "no SMS found", which looks like the pipeline correctly skipping.
 - **The hard `zelle_confirmed_at` lock** is intentional. If you need to test a re-run after a successful pay, delete `~/.tmo_state/bill_<YYYY-MM>.json` rather than editing it, unless you know which fields the next stage will read.
-- **A crash mid-Zelle** (after `zelle_attempted_at` but before `zelle_confirmed_at`) blocks subsequent runs and alerts **once** (the `zelle_gate` alert is deduped per month). Verify in the BoA UI, then reconcile — don't `--force`: if it **did** pay, `app.py --mark-paid <id>` (records it, keeps the re-payment lock); if it **didn't**, `rm ~/.tmo_state/bill_<YYYY-MM>.json` to allow a fresh attempt. Deleting a month that *did* pay causes a double payment.
+- **A crash mid-Zelle** (after `zelle_attempted_at` but before `zelle_confirmed_at`) blocks subsequent runs (the one exception is a browser that never started — see `browser_setup.py` above) and alerts **once** (the `zelle_gate` alert is deduped per month). Verify in the BoA UI, then reconcile — don't `--force`: if it **did** pay, `app.py --mark-paid <id>` (records it, keeps the re-payment lock); if it **didn't**, `rm ~/.tmo_state/bill_<YYYY-MM>.json` to allow a fresh attempt. Deleting a month that *did* pay causes a double payment.
 - **Confirmation screenshots are not emailed** even on success — they're saved to the repo root only. This is deliberate so BoA UI state never leaves the machine.
 - **`.env` and `~/.tmo_browser_profile/`** are secret-bearing — the profile holds live BoA session cookies. Both are gitignored. Don't put the profile in a syncing folder.
 - The persistent profile occasionally needs to be deleted (`rm -rf ~/.tmo_browser_profile`) if BoA invalidates the "trust this device" cookie — the next run will require fresh MFA and re-establish the cookie.

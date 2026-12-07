@@ -102,3 +102,32 @@ def test_month_lock_is_per_month():
                 assert a is True
                 with state.month_lock("2026-07") as b:
                     assert b is True
+
+
+def test_clear_fields_removes_keys_and_ignores_missing():
+    with tempfile.TemporaryDirectory() as tmp:
+        with _patched_state_dir(Path(tmp)):
+            state.save_state(
+                "2026-06", {"zelle_attempted_at": "t", "parsed_total": 1.0}
+            )
+            st = state.clear_fields("2026-06", "zelle_attempted_at", "nope")
+            assert st == {"parsed_total": 1.0}
+            assert state.load_state("2026-06") == {"parsed_total": 1.0}
+
+
+def test_archive_pdf_copies_into_private_bills_dir():
+    """The bill PDF is kept inside tmo's own state directory so a cleanup of
+    ~/Downloads cannot strand a run that resumes later."""
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "Downloads" / "SummaryBill.pdf"
+        src.parent.mkdir()
+        src.write_bytes(b"%PDF-1.4 bill")
+        state_dir = Path(tmp) / ".tmo_state"
+        with _patched_state_dir(state_dir):
+            dest = Path(state.archive_pdf("2026-06", str(src)))
+        assert dest == state_dir / "bills" / "bill_2026-06.pdf"
+        assert dest.read_bytes() == b"%PDF-1.4 bill"
+        assert (dest.stat().st_mode & 0o777) == 0o600
+        assert (dest.parent.stat().st_mode & 0o777) == 0o700
+        src.unlink()
+        assert dest.exists()
