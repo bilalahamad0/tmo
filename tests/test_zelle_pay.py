@@ -314,3 +314,207 @@ def test_browser_unavailable_reports_no_payment_attempted(
         "payment_attempted": False,
     }
     stealth.assert_not_called()  # never got as far as a page
+
+
+# --------------------------------------------------------------------------
+# _wait_for_recipient: poll for the Pay button instead of "networkidle"
+# --------------------------------------------------------------------------
+
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def test_wait_for_recipient_returns_once_the_list_loads(monkeypatch):
+    entry = object()
+    finds = iter([None, None, entry])
+    monkeypatch.setattr(zelle_pay, "_find_recipient", lambda p, n: next(finds))
+    clock = _Clock()
+
+    got = zelle_pay._wait_for_recipient(
+        MagicMock(), "Real Recipient", sleep=clock.sleep, now=clock.now
+    )
+
+    assert got is entry
+    assert clock.t == 6.0
+
+
+def test_wait_for_recipient_gives_up_after_timeout(monkeypatch):
+    monkeypatch.setattr(zelle_pay, "_find_recipient", lambda p, n: None)
+    clock = _Clock()
+
+    got = zelle_pay._wait_for_recipient(
+        MagicMock(), "Real Recipient", timeout_s=45,
+        sleep=clock.sleep, now=clock.now,
+    )
+
+    assert got is None
+    assert clock.t >= 45
+
+
+# --------------------------------------------------------------------------
+# payment_attempted: False only before the first click that could submit
+# --------------------------------------------------------------------------
+
+@pytest.fixture
+def boa(monkeypatch, tmp_path):
+    """Run handle_boa_zelle against a mocked browser: login succeeds with no
+    MFA, and individual steps are overridden per test."""
+    import contextlib
+
+    config = {
+        "BOA_USERNAME": "user",
+        "BOA_PASSWORD": "pass",
+        "ZELLE_RECIPIENT_NAME": "Real Recipient",
+        "ZELLE_AMOUNT_CAP": "300",
+    }
+    monkeypatch.setattr(
+        zelle_pay, "get_env_or_keychain", lambda env, svc: config.get(env)
+    )
+    monkeypatch.setattr(zelle_pay, "BROWSER_PROFILE_DIR", str(tmp_path / "p"))
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "placeholder")
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH")
+    monkeypatch.delenv("ZELLE_LIVE_SEND", raising=False)
+    monkeypatch.setattr(zelle_pay.time, "sleep", lambda s: None)
+
+    page = MagicMock()
+    page.locator.return_value.filter.return_value.count.return_value = 0
+    page.get_by_text.return_value.filter.return_value.count.return_value = 0
+    context = MagicMock()
+    context.pages = [page]
+
+    @contextlib.contextmanager
+    def fake_sync_playwright():
+        yield MagicMock()
+
+    monkeypatch.setattr(zelle_pay, "sync_playwright", fake_sync_playwright)
+    monkeypatch.setattr(
+        zelle_pay.browser_setup, "launch_persistent_context",
+        MagicMock(return_value=context),
+    )
+    monkeypatch.setattr(zelle_pay, "Stealth", MagicMock())
+    monkeypatch.setattr(
+        zelle_pay, "_wait_for_recipient", MagicMock(return_value=MagicMock())
+    )
+    monkeypatch.setattr(
+        zelle_pay, "_fill_amount", MagicMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        zelle_pay, "_advance_to_review", MagicMock(return_value=True)
+    )
+    return page
+
+
+def test_zelle_page_timeout_reports_no_payment_attempted(boa):
+    """2026-12-07: opening the Zelle page timed out. That is before any
+    payment step, so the month must stay retryable."""
+    boa.goto.side_effect = [None, TimeoutError("Page.goto: Timeout 60000ms")]
+
+    result = zelle_pay.handle_boa_zelle("90.91")
+
+    assert result["status"] == "error"
+    assert "Timeout" in result["error"]
+    assert result["payment_attempted"] is False
+    zelle_pay._advance_to_review.assert_not_called()
+
+
+def test_zelle_page_opens_without_waiting_for_networkidle(boa):
+    zelle_pay._wait_for_recipient.return_value = None
+
+    zelle_pay.handle_boa_zelle("90.91")
+
+    zelle_url_call = boa.goto.call_args_list[1]
+    assert zelle_url_call.args[0] == zelle_pay.ZELLE_HOME_URL
+    assert zelle_url_call.kwargs["wait_until"] == "domcontentloaded"
+
+
+def test_zelle_page_still_busy_is_not_fatal(boa):
+    boa.wait_for_load_state.side_effect = TimeoutError("still busy")
+    zelle_pay._wait_for_recipient.return_value = None
+
+    result = zelle_pay.handle_boa_zelle("90.91")
+
+    # It went on to look for the recipient instead of failing on the page.
+    zelle_pay._wait_for_recipient.assert_called_once()
+    assert "not found" in result["error"]
+
+
+def test_recipient_not_found_reports_no_payment_attempted(boa):
+    zelle_pay._wait_for_recipient.return_value = None
+
+    result = zelle_pay.handle_boa_zelle("90.91")
+
+    assert result["status"] == "error"
+    assert result["payment_attempted"] is False
+
+
+def test_amount_field_missing_reports_no_payment_attempted(boa):
+    zelle_pay._fill_amount.return_value = False
+
+    result = zelle_pay.handle_boa_zelle("90.91")
+
+    assert result["status"] == "error"
+    assert result["payment_attempted"] is False
+    zelle_pay._advance_to_review.assert_not_called()
+
+
+def test_review_not_reached_keeps_payment_possible(boa):
+    """Advancing the form clicks label-matched buttons, so from that point a
+    failure may not be assumed harmless."""
+    zelle_pay._advance_to_review.return_value = False
+
+    result = zelle_pay.handle_boa_zelle("90.91")
+
+    assert result["status"] == "error"
+    assert result["payment_attempted"] is True
+
+
+def test_crash_while_advancing_keeps_payment_possible(boa):
+    zelle_pay._advance_to_review.side_effect = RuntimeError("detached")
+
+    result = zelle_pay.handle_boa_zelle("90.91")
+
+    assert result["status"] == "error"
+    assert result["payment_attempted"] is True
+
+
+def test_dry_run_still_reaches_review(boa):
+    result = zelle_pay.handle_boa_zelle("90.91")
+
+    assert result["status"] == "dry_run"
+
+
+@pytest.mark.parametrize(
+    "overrides,amount",
+    [
+        ({"BOA_USERNAME": None}, "10.00"),
+        ({"ZELLE_RECIPIENT_NAME": None}, "10.00"),
+        ({}, "abc"),
+        ({}, "0"),
+        ({}, "999.00"),
+    ],
+)
+def test_config_errors_report_no_payment_attempted(
+    monkeypatch, overrides, amount
+):
+    config = {
+        "BOA_USERNAME": "user",
+        "BOA_PASSWORD": "pass",
+        "ZELLE_RECIPIENT_NAME": "Real Recipient",
+        "ZELLE_AMOUNT_CAP": "300",
+    }
+    config.update(overrides)
+    monkeypatch.setattr(
+        zelle_pay, "get_env_or_keychain", lambda env, svc: config.get(env)
+    )
+
+    result = zelle_pay.handle_boa_zelle(amount)
+
+    assert result["status"] == "error"
+    assert result["payment_attempted"] is False

@@ -7,6 +7,12 @@
   {"status": "error", "error": "...", "error_kind": "browser_unavailable",
    "payment_attempted": false}   # Chromium never started; BoA not contacted
 
+Every "error" result carries payment_attempted. It is false only when the
+run stopped before the first click that advances the payment form (after
+the recipient and amount are entered); nothing before that point can move
+money, so app.py may clear zelle_attempted_at and let the next run retry.
+From that click on it is true, and the month stays locked for a human.
+
 "sent" means the payment went through - proven by a captured confirmation id
 AND/OR BoA's "Your payment is sent." banner. "sent_unconfirmed" means Pay was
 clicked but NEITHER signal was seen, so a human must verify in Bank of America
@@ -146,6 +152,34 @@ EDIT_BUTTON_KEYWORDS = (
     "edit", "delete", "remove", "manage", "more", "options",
     "change", "modify",
 )
+
+
+ZELLE_HOME_URL = "https://secure.bankofamerica.com/paytransfer-peerpay/home/?"
+
+
+def _wait_for_recipient(
+    page,
+    name: str,
+    timeout_s: float = 45.0,
+    poll_s: float = 3.0,
+    sleep=time.sleep,
+    now=time.monotonic,
+):
+    """Poll for the recipient's Pay button until it appears or time runs out.
+
+    The page used to be opened with wait_until="networkidle", but BoA's
+    Zelle page can keep background requests going for longer than the
+    timeout (2026-12-07), which failed the run before the list was even
+    searched. Waiting for the element we need is what actually matters.
+    """
+    deadline = now() + timeout_s
+    while True:
+        entry = _find_recipient(page, name)
+        if entry is not None:
+            return entry
+        if now() >= deadline:
+            return None
+        sleep(poll_s)
 
 
 def _find_recipient(page, name: str):
@@ -503,11 +537,13 @@ def handle_boa_zelle(amount: str) -> dict:
                 "'security add-generic-password -s BoA_Username -a \"$USER\" -w <user>' and "
                 "'security add-generic-password -s BoA_Password -a \"$USER\" -w <pass>'."
             ),
+            "payment_attempted": False,
         }
     if not recipient_name:
         return {
             "status": "error",
             "error": "ZELLE_RECIPIENT_NAME not configured (env or Keychain).",
+            "payment_attempted": False,
         }
 
     # Defense-in-depth amount validation. app.py's safety gate also enforces
@@ -517,11 +553,16 @@ def handle_boa_zelle(amount: str) -> dict:
     try:
         amt = float(amount)
     except (TypeError, ValueError):
-        return {"status": "error", "error": f"Invalid amount: {amount!r}"}
+        return {
+            "status": "error",
+            "error": f"Invalid amount: {amount!r}",
+            "payment_attempted": False,
+        }
     if amt <= 0:
         return {
             "status": "error",
             "error": "Amount is 0 or negative; nothing to pay.",
+            "payment_attempted": False,
         }
     cap_str = get_env_or_keychain("ZELLE_AMOUNT_CAP", "ZELLE_AMOUNT_CAP")
     try:
@@ -535,6 +576,7 @@ def handle_boa_zelle(amount: str) -> dict:
                 f"Amount ${amt:.2f} exceeds cap ${cap:.2f}; refusing to send. "
                 "Raise ZELLE_AMOUNT_CAP only after manual review."
             ),
+            "payment_attempted": False,
         }
 
     live = _live_send_enabled()
@@ -573,6 +615,9 @@ def handle_boa_zelle(amount: str) -> dict:
         page = context.pages[0] if context.pages else context.new_page()
         Stealth().apply_stealth_sync(page)
 
+        # Flips to True just before the first click that advances the
+        # payment form. Until then no money can move (see module docstring).
+        payment_possible = False
         try:
             print("Navigating to Bank of America...")
             page.goto(
@@ -725,6 +770,7 @@ def handle_boa_zelle(amount: str) -> dict:
                         "status": "error",
                         "error": "MFA timeout - OTP not entered",
                         "screenshot": "mfa_timeout.png",
+                        "payment_attempted": False,
                     }
 
                 # Click "Save this device" so future runs skip MFA entirely.
@@ -732,16 +778,18 @@ def handle_boa_zelle(amount: str) -> dict:
 
             print("Navigating to Zelle Transfer page...")
             page.goto(
-                "https://secure.bankofamerica.com/paytransfer-peerpay/home/?",
-                wait_until="networkidle",
+                ZELLE_HOME_URL, wait_until="domcontentloaded", timeout=60000
             )
+            # Give the page a chance to settle, but never fail on it: the
+            # recipient wait below is what decides whether the page is ready.
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                print("Zelle page still busy after 15s; looking for the "
+                      "recipient anyway.")
 
             print(f"Locating recipient: {recipient_name}")
-            recipient_entry = _find_recipient(page, recipient_name)
-            if recipient_entry is None:
-                # Wait briefly for late-loading recipient list
-                time.sleep(3)
-                recipient_entry = _find_recipient(page, recipient_name)
+            recipient_entry = _wait_for_recipient(page, recipient_name)
             if recipient_entry is None:
                 screenshot = "zelle_recipient_not_found.png"
                 page.screenshot(path=screenshot, full_page=True)
@@ -754,6 +802,7 @@ def handle_boa_zelle(amount: str) -> dict:
                         f"displays."
                     ),
                     "screenshot": screenshot,
+                    "payment_attempted": False,
                 }
             recipient_entry.click()
             time.sleep(2)
@@ -776,6 +825,7 @@ def handle_boa_zelle(amount: str) -> dict:
                         "recipient click landed on a non-navigating element."
                     ),
                     "screenshot": screenshot,
+                    "payment_attempted": False,
                 }
 
             # Tab off the amount field so BoA commits the value
@@ -791,6 +841,9 @@ def handle_boa_zelle(amount: str) -> dict:
 
             # Multi-step: click Next/Review repeatedly, filling date along
             # the way, until we reach the final Review screen (Send button).
+            # These buttons are matched by label, so from here on a click
+            # could in theory submit the payment: treat it as possible.
+            payment_possible = True
             if not _advance_to_review(page):
                 screenshot = "zelle_review_not_reached.png"
                 page.screenshot(path=screenshot, full_page=True)
@@ -802,6 +855,7 @@ def handle_boa_zelle(amount: str) -> dict:
                         f"Check {screenshot} to see where the flow stalled."
                     ),
                     "screenshot": screenshot,
+                    "payment_attempted": True,
                 }
 
             if not live:
@@ -860,6 +914,7 @@ def handle_boa_zelle(amount: str) -> dict:
                 "status": "error",
                 "error": str(e),
                 "screenshot": screenshot,
+                "payment_attempted": payment_possible,
             }
 
 

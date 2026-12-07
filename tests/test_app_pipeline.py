@@ -858,3 +858,71 @@ def test_main_reports_browser_unavailable_not_pipeline_crash(
     assert app.main() == 4
     alert.assert_called_once()
     assert alert.call_args[0][0] == "browser_unavailable"
+
+
+# --------------------------------------------------------------------------
+# Zelle errors before the payment could be submitted stay retryable
+# --------------------------------------------------------------------------
+
+def test_zelle_error_before_submit_rolls_back_and_alerts(
+    pipeline, monkeypatch
+):
+    """2026-12-07: BoA's Zelle page timed out before the recipient was even
+    chosen. No payment could have moved, so the month must not be locked."""
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    pipeline.trigger_zelle.return_value = {
+        "status": "error",
+        "error": "Page.goto: Timeout 30000ms exceeded.",
+        "screenshot": "zelle_error.png",
+        "payment_attempted": False,
+    }
+
+    rc = app._run_pipeline(YM, pipeline.fake_pdf, force=False)
+
+    assert rc == 6
+    assert "zelle_attempted_at" not in _state()
+    stage, body = pipeline.send_failure.call_args[0][:2]
+    assert stage == "zelle_send"
+    assert body.startswith("No payment was sent")
+    assert "next scheduled run will try again" in body
+    assert "Page.goto: Timeout" in body
+
+    # The next run passes the safety gate and pays.
+    pipeline.trigger_zelle.return_value = dict(SENT)
+    assert app._run_pipeline(YM, pipeline.fake_pdf, force=False) == 0
+    assert _state()["zelle_confirmed_at"]
+
+
+def test_zelle_error_after_submit_possible_keeps_attempt(
+    pipeline, monkeypatch
+):
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    pipeline.trigger_zelle.return_value = {
+        "status": "error",
+        "error": "Could not reach Review screen after amount entry.",
+        "payment_attempted": True,
+    }
+
+    rc = app._run_pipeline(YM, pipeline.fake_pdf, force=False)
+
+    assert rc == 6
+    assert _state()["zelle_attempted_at"]
+    body = pipeline.send_failure.call_args[0][1]
+    assert not body.startswith("No payment was sent")
+
+
+def test_zelle_error_before_submit_restores_earlier_attempt(
+    pipeline, monkeypatch
+):
+    monkeypatch.setenv("ZELLE_LIVE_SEND", "1")
+    state_mod.save_state(YM, {"zelle_attempted_at": "2026-05-06T09:00:00"})
+    pipeline.trigger_zelle.return_value = {
+        "status": "error",
+        "error": "MFA timeout - OTP not entered",
+        "payment_attempted": False,
+    }
+
+    assert app._run_pipeline(YM, pipeline.fake_pdf, force=True) == 6
+    assert _state()["zelle_attempted_at"] == "2026-05-06T09:00:00"
+    body = pipeline.send_failure.call_args[0][1]
+    assert "earlier attempt from 2026-05-06T09:00:00" in body

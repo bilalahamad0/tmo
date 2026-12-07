@@ -253,6 +253,7 @@ Located at `~/.tmo_state/bill_<YYYY-MM>.json`. Stage progression:
 **Idempotency rules:**
 
 - `zelle_confirmed_at` is the hard lock. Once set, even `--force` cannot trigger another payment for that month. The only way to bypass is `rm ~/.tmo_state/bill_<YYYY-MM>.json`.
+- A Zelle failure **before the payment form was advanced** (BoA login, MFA, opening the Zelle page, finding the recipient, entering the amount) cannot have moved money: `zelle_pay` reports `payment_attempted: false`, the attempt marker is cleared, the `zelle_send` alert starts with "No payment was sent", and the next scheduled run retries on its own.
 - `zelle_attempted_at` set without `zelle_confirmed_at` (e.g. crash mid-flow, or a send whose confirmation couldn't be scraped) blocks future runs and alerts **once** (the `zelle_gate` alert is deduped per month). Verify in the BoA app whether the payment actually went through, then reconcile: if it **did**, `app.py --mark-paid <confirmation_id>` (records it and keeps the re-payment lock); if it **didn't**, `rm ~/.tmo_state/bill_<YYYY-MM>.json` to allow a fresh attempt. Deleting a month that *did* pay causes a double payment — prefer `--mark-paid`.
 
 ---

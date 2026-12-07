@@ -603,20 +603,22 @@ def _run_pipeline(
     result = _trigger_zelle(special_amount)
     status = result.get("status")
 
-    if (
-        result.get("error_kind") == "browser_unavailable"
-        and result.get("payment_attempted") is False
-    ):
-        # zelle_pay's browser never started, so BoA was never contacted.
-        # Undo this run's attempt marker (restoring any earlier one, which a
-        # --force run may carry) so the month is not locked, then re-spin.
-        if zelle_live:
-            if prior_attempt:
-                state_mod.update_state(
-                    year_month, zelle_attempted_at=prior_attempt
-                )
-            else:
-                state_mod.clear_fields(year_month, "zelle_attempted_at")
+    # zelle_pay reports payment_attempted=False only when it stopped before
+    # the first click that could submit the payment (login, MFA, opening the
+    # Zelle page, finding the recipient, entering the amount). Undo this
+    # run's attempt marker (restoring any earlier one a --force run may
+    # carry) so the month stays retryable instead of locked for a human.
+    # A missing flag, or True, keeps the marker: the conservative default.
+    no_payment = status == "error" and result.get("payment_attempted") is False
+    if no_payment and zelle_live:
+        if prior_attempt:
+            st = state_mod.update_state(
+                year_month, zelle_attempted_at=prior_attempt
+            )
+        else:
+            st = state_mod.clear_fields(year_month, "zelle_attempted_at")
+    if no_payment and result.get("error_kind") == "browser_unavailable":
+        # The browser never started: re-spin the pipeline (see main()).
         raise browser_setup.BrowserUnavailableError(
             result.get("error") or "zelle_pay could not start Chromium"
         )
@@ -630,6 +632,19 @@ def _run_pipeline(
 
     if status not in ("sent", "sent_unconfirmed"):
         err = result.get("error", "unknown")
+        if no_payment:
+            after = (
+                f"An earlier attempt from {prior_attempt} is still recorded, "
+                "so the month stays blocked until that one is verified in "
+                "Bank of America."
+                if prior_attempt
+                else "The next scheduled run will try again."
+            )
+            err = (
+                "No payment was sent: the run stopped before the payment "
+                f"form was submitted, so this run's attempt was cleared. "
+                f"{after}\n\n{err}"
+            )
         screenshot = result.get("screenshot")
         notify.send_failure_alert(
             "zelle_send", err, [screenshot] if screenshot else []
