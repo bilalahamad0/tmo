@@ -26,7 +26,7 @@ Per-bill state lives at `~/.tmo_state/bill_<YYYY-MM>.json` and is the source of 
 # Setup (one-time)
 python3 -m venv tmobile_env
 ./tmobile_env/bin/pip install -r requirements.txt
-./tmobile_env/bin/playwright install chromium
+./tmobile_env/bin/python browser_setup.py   # Chromium -> ~/.tmo_playwright_browsers
 
 # Full pipeline
 ./tmobile_env/bin/python app.py
@@ -66,6 +66,8 @@ python3 -m venv tmobile_env
 **`zelle_pay.py`** drives BoA's Zelle multi-step flow with Playwright + `playwright-stealth` (BoA blocks vanilla Playwright). Recipient lookup uses **exact accessible-name matching** on the Pay button (filters Edit/Delete/Manage). OTP is auto-pulled from `sms_utils.find_otp_code()`. `ZELLE_LIVE_SEND=0` (default) is a **dry-run that stops at the Review screen** and saves `zelle_review_dryrun.png`; only `ZELLE_LIVE_SEND=1` clicks Send.
 
 **`download_bill.py`** uses a **persistent Playwright profile at `~/.tmo_browser_profile/`** so the "Trust this device" cookie survives ~30 days and most runs skip 2FA. `_dismiss_overlays()` handles OneTrust, the T-Mobile Privacy notice, and the MoEngage popup, in that order.
+
+**`browser_setup.py`** keeps Playwright's Chromium in `~/.tmo_playwright_browsers/` (via `PLAYWRIGHT_BROWSERS_PATH`) instead of the default `~/Library/Caches/ms-playwright`, which macOS can purge — that killed every run on 2026-12-06/07. Both browser launches go through `browser_setup.launch_persistent_context()`, which on "Executable doesn't exist" runs `playwright install --force chromium` once and retries. Call `configure_browsers_path()` before `sync_playwright()` starts: the driver reads the variable at startup.
 
 **`sms_utils.py`** reads `chat.db` via sqlite3 directly (AppleScript is unreliable on Big Sur+). On Big Sur+ some messages have a NULL `text` column and the body lives in a binary `attributedBody` blob — `_decode_attributed_body()` extracts the longest printable-ASCII run as a heuristic.
 

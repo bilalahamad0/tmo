@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 from playwright_stealth import Stealth
 
+import browser_setup
 from notify import send_2fa_alert
 from security_utils import get_keychain_password
 
@@ -481,6 +482,7 @@ def download_tmobile_bill(known_posted_date: str | None = None) -> dict:
         )
 
     os.makedirs(BROWSER_PROFILE_DIR, exist_ok=True)
+    browser_setup.configure_browsers_path()
     with sync_playwright() as p:
         u_agent = (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -489,7 +491,8 @@ def download_tmobile_bill(known_posted_date: str | None = None) -> dict:
         )
         # Persistent context: cookies survive across runs so T-Mobile's
         # "remember device" can skip 2FA after the first successful login.
-        context = p.chromium.launch_persistent_context(
+        context = browser_setup.launch_persistent_context(
+            p,
             user_data_dir=BROWSER_PROFILE_DIR,
             headless=False,
             slow_mo=500,

@@ -31,6 +31,7 @@ from playwright_stealth import Stealth
 
 load_dotenv()
 
+import browser_setup  # noqa: E402
 import sms_utils  # noqa: E402
 from security_utils import get_env_or_keychain, get_keychain_password  # noqa: E402
 
@@ -541,10 +542,12 @@ def handle_boa_zelle(amount: str) -> dict:
     )
 
     os.makedirs(BROWSER_PROFILE_DIR, exist_ok=True)
+    browser_setup.configure_browsers_path()
     with sync_playwright() as p:
         # Persistent context: cookies/localStorage survive across runs so
         # BoA's "trust this device" eliminates MFA on subsequent runs.
-        context = p.chromium.launch_persistent_context(
+        context = browser_setup.launch_persistent_context(
+            p,
             user_data_dir=BROWSER_PROFILE_DIR,
             headless=False,
             viewport={"width": 1440, "height": 900},

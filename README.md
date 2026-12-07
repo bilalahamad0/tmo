@@ -73,7 +73,7 @@ Each stage records its outcome to `~/.tmo_state/bill_<YYYY-MM>.json`. A re-run s
 ```bash
 python3 -m venv tmobile_env
 ./tmobile_env/bin/pip install -r requirements.txt
-./tmobile_env/bin/playwright install chromium
+./tmobile_env/bin/python browser_setup.py   # installs Chromium into ~/.tmo_playwright_browsers
 ```
 
 ### 2. Sensitive credentials in macOS Keychain
