@@ -34,6 +34,12 @@ BILL_PAGE_PATTERN = re.compile(
     r"/(?:bill/summary|account-hub/bill|bill)", re.IGNORECASE
 )
 BROWSER_PROFILE_DIR = os.path.expanduser("~/.tmo_browser_profile")
+# T-Mobile's page when a phone approval is declined or expires ("Oops - we
+# couldn't confirm your identity."). Nothing more will happen on that page.
+IDENTITY_FAILED_PATTERN = re.compile(
+    r"could(?:n['’]?t| not)\s+confirm\s+your\s+identity", re.IGNORECASE
+)
+APPROVAL_TIMEOUT_S = 300
 
 
 def _sha256(path: str) -> str:
@@ -189,21 +195,74 @@ def _login(page, t_user: str, t_pass: str | None = None) -> None:
         except Exception:
             pass
 
-    print("Waiting for 'Check the notification' message or dashboard redirect...")
+    _wait_for_approval(page)
+    # Same as the old wait_for_url(..., wait_until="load"): let the dashboard
+    # finish loading before the next step clicks anything.
     try:
-        n_msg = page.locator("text=/Check the notification/i, text=/notification/i").filter(visible=True).first
-        if n_msg.is_visible(timeout=10000):
-            print("Detected 2FA notification prompt. Sending 2FA alert email...")
-            send_2fa_alert()
-    except Exception:
-        pass
-
-    print(
-        "Waiting up to 5 minutes for approval to reach dashboard...", flush=True
-    )
-    page.wait_for_url(DASHBOARD_URL_PATTERN, timeout=300000)
+        page.wait_for_load_state("load", timeout=30000)
+    except Exception as e:
+        print(f"Dashboard still loading after 30s, continuing: {e}")
     print("Successfully reached the dashboard!", flush=True)
     _dismiss_cookie_banner(page)
+
+
+def _page_text(page) -> str:
+    try:
+        return page.locator("body").inner_text(timeout=2000)
+    except Exception:
+        return ""
+
+
+def _wait_for_approval(
+    page,
+    timeout_s: int = APPROVAL_TIMEOUT_S,
+    poll_s: float = 2.0,
+    grace_s: float = 6.0,
+    alert=send_2fa_alert,
+    sleep=time.sleep,
+    now=time.monotonic,
+) -> None:
+    """Wait for the sign-in to reach the dashboard, failing fast.
+
+    If the dashboard has not loaded after a short grace period, T-Mobile is
+    waiting for an approval on the phone: email the 2FA alert once so a
+    person knows to approve it (the old on-page text check never matched
+    T-Mobile's current page, so the alert was never sent). Stop as soon as
+    T-Mobile shows its "couldn't confirm your identity" page instead of
+    waiting out the full timeout.
+    """
+    minutes = max(1, round(timeout_s / 60))
+    start = now()
+    alerted = False
+    while True:
+        if DASHBOARD_URL_PATTERN.search(page.url):
+            return
+        if IDENTITY_FAILED_PATTERN.search(_page_text(page)):
+            raise RuntimeError(
+                "T-Mobile could not confirm your identity: the sign-in "
+                "approval on your phone was declined or not completed in "
+                "time. Start the run again and approve the T-Mobile prompt "
+                f"within {minutes} minutes."
+            )
+        elapsed = now() - start
+        if not alerted and elapsed >= grace_s:
+            alerted = True
+            print(
+                "Waiting for the T-Mobile sign-in to be approved on the "
+                f"phone (up to {minutes} minutes). Sending 2FA alert email...",
+                flush=True,
+            )
+            try:
+                alert()
+            except Exception as e:
+                print(f"Could not send the 2FA alert email: {e}")
+        if elapsed >= timeout_s:
+            raise RuntimeError(
+                f"T-Mobile sign-in was not approved within {minutes} minutes "
+                f"(still on {page.url[:80]}). Start the run again and approve "
+                "the T-Mobile prompt on your phone."
+            )
+        sleep(poll_s)
 
 
 def _navigate_to_bill_page(page) -> None:

@@ -289,7 +289,10 @@ def send_2fa_alert() -> bool:
     msg["From"] = f"T-Mobile Automation <{sender}>"
     msg["To"] = recipient
     msg.set_content(
-        "T-Mobile automation is waiting for approval on your phone.\n\n"
-        "Please open the T-Life app and approve the request."
+        "T-Mobile automation is waiting for you to approve a sign-in on "
+        "your phone.\n\n"
+        "Open the T-Life app and approve the request within 5 minutes. "
+        "If it is not approved in time, this run stops before downloading "
+        "the bill, and nothing is paid until the next run."
     )
     return _send(msg, sender, password)

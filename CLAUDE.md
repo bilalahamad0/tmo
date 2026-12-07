@@ -65,7 +65,7 @@ python3 -m venv tmobile_env
 
 **`zelle_pay.py`** drives BoA's Zelle multi-step flow with Playwright + `playwright-stealth` (BoA blocks vanilla Playwright). Recipient lookup uses **exact accessible-name matching** on the Pay button (filters Edit/Delete/Manage). OTP is auto-pulled from `sms_utils.find_otp_code()`. `ZELLE_LIVE_SEND=0` (default) is a **dry-run that stops at the Review screen** and saves `zelle_review_dryrun.png`; only `ZELLE_LIVE_SEND=1` clicks Send.
 
-**`download_bill.py`** uses a **persistent Playwright profile at `~/.tmo_browser_profile/`** so the "Trust this device" cookie survives ~30 days and most runs skip 2FA. `_dismiss_overlays()` handles OneTrust, the T-Mobile Privacy notice, and the MoEngage popup, in that order.
+**`download_bill.py`** uses a **persistent Playwright profile at `~/.tmo_browser_profile/`** so the "Trust this device" cookie survives ~30 days and most runs skip 2FA. `_dismiss_overlays()` handles OneTrust, the T-Mobile Privacy notice, and the MoEngage popup, in that order. The T-Mobile session usually expires between monthly runs, so sign-in waits for a phone approval: `_wait_for_approval()` emails the 2FA alert if the dashboard hasn't loaded after 6 s, and stops as soon as T-Mobile shows "couldn't confirm your identity" (a declined or expired approval) instead of waiting the full 5 minutes.
 
 **`browser_setup.py`** — the pipeline must not depend on anything a machine cleanup can delete. On 2026-12-06 a cleanup of `~/Library/Caches` on the Mini (Playwright's default browser dir) crashed every run. Layers, outermost first:
 - Chromium lives in `~/.tmo_playwright_browsers/` (`configure_browsers_path()` sets `PLAYWRIGHT_BROWSERS_PATH`; call it before `sync_playwright()` starts, the driver reads it at startup).
