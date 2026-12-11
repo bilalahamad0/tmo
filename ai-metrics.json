@@ -1,16 +1,17 @@
 {
   "projectId": "tmo",
-  "lastUpdated": "2026-12-06",
+  "lastUpdated": "2026-12-10",
   "aiContribution": 75,
   "agents": [
     {
       "name": "Antigravity",
       "provider": "Google DeepMind",
-      "period": "Apr 2026",
+      "period": "Apr – Nov 2026",
       "models": [
-        "Gemini 2.5 Flash"
+        "Gemini 2.5 Flash",
+        "Gemini 3.8 Flash"
       ],
-      "tokens": 90000,
+      "tokens": 92487314,
       "role": "Pipeline scaffolding & automation architecture"
     },
     {
@@ -19,21 +20,26 @@
       "period": "May 2026 – Present",
       "models": [
         "Claude Opus 4.8",
-        "Claude Opus 4.7"
+        "Claude Opus 4.7",
+        "Claude Opus 5",
+        "Claude Opus 5.5"
       ],
-      "tokens": 133215702,
+      "tokens": 187290503,
       "role": "Zelle hardening, login robustness & dashboards"
     }
   ],
-  "totalTokens": 133305702,
-  "totalCommits": 67,
-  "linesOfCode": 5793,
+  "totalTokens": 279777817,
+  "totalCommits": 72,
+  "linesOfCode": 7156,
   "devCycleDays": 9,
   "manualEstimateDays": 36,
   "impact": "Zero-touch monthly billing cycle",
   "cycle": "9 active days",
   "beforeAI": "Manual Python script, ran per request",
   "afterAI": "Event-driven E2E billing automation",
-  "tests": 230,
-  "testSuites": 11
+  "tests": 306,
+  "testSuites": 12,
+  "tokensLastUpdated": "2026-12-10",
+  "mergedPRs": 24,
+  "totalPRs": 24
 }
