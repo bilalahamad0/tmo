@@ -59,7 +59,8 @@ Each stage records its outcome to `~/.tmo_state/bill_<YYYY-MM>.json`. A re-run s
 | `state.py` | Atomic JSON state file at `~/.tmo_state/bill_<YYYY-MM>.json`, plus the archived bill PDF in `~/.tmo_state/bills/` |
 | `browser_setup.py` | Keeps Chromium in `~/.tmo_playwright_browsers`, reinstalls it if a cleanup deletes it, and flags a browser that can't start so the run can retry safely |
 | `security_utils.py` | macOS Keychain helpers for sensitive credentials |
-| `auto_process.sh` | Thin shell entrypoint invoked by the LaunchAgent |
+| `auto_process.sh` | Thin shell entrypoint invoked by the LaunchAgent; rebuilds the dashboard after every run |
+| `dashboard.py` | Builds `dashboard.html`, the month-by-month history: what each month ended up as (from the state files), every scheduled run and what it did (from `automation.log`), and the per-line charges. Local files only; phone numbers, emails and home paths from the log are masked |
 | `com.example.tmobile_automation.plist` | LaunchAgent template (sed-substituted at install) |
 | `tests/` | Unit + feature tests (state, notify, parser, sms_utils, security, safety gate, pipeline orchestration) |
 | `pyproject.toml` | Pytest + coverage configuration (95% gate) |
@@ -201,6 +202,10 @@ Both T-Mobile and BoA cache "trust this device" cookies in `~/.tmo_browser_profi
 
 # Just Zelle subsystem (reads ZELLE_LIVE_SEND from .env)
 ./tmobile_env/bin/python zelle_pay.py 75.00
+
+# Rebuild the monthly history dashboard (also runs after every scheduled run)
+./tmobile_env/bin/python dashboard.py            # -> dashboard.html
+./tmobile_env/bin/python dashboard.py out.html --state-dir DIR --log FILE
 ```
 
 ---

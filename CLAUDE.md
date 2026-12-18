@@ -49,6 +49,9 @@ python3 -m venv tmobile_env
 ./tmobile_env/bin/python download_bill.py
 ./tmobile_env/bin/python zelle_pay.py 75.00     # respects ZELLE_LIVE_SEND
 
+# Rebuild the monthly history dashboard (auto_process.sh does this after every run)
+./tmobile_env/bin/python dashboard.py            # -> dashboard.html (gitignored)
+
 # Tests
 ./tmobile_env/bin/python -m pytest tests/ -v
 ./tmobile_env/bin/python -m pytest tests/test_parse_bill.py::test_specific -v
@@ -76,6 +79,8 @@ python3 -m venv tmobile_env
 - `app._run_with_respin()` re-runs the whole pipeline on `BrowserUnavailableError` (`TMO_RESPIN_ATTEMPTS`, default 3 runs; `TMO_RESPIN_DELAY_S`, default 300) under the same month lock; finished stages are skipped from state. If every attempt fails it sends a `browser_unavailable` alert and exits **4**; the next scheduled run tries again.
 
 The downloaded bill PDF is copied to `~/.tmo_state/bills/bill_<YYYY-MM>.pdf` (`state.archive_pdf`) and `pdf_path` points there, so a cleanup of `~/Downloads` can't strand a resumed run. If the stored PDF is gone anyway, Stage 1+2 downloads it again **without** `known_posted_date` — passing it makes `download_bill` answer `not_new`, and the run would exit 0 every time without paying.
+
+**`dashboard.py`** builds `dashboard.html` from two local sources: the state files (where each month ended up) and `automation.log` (every run `auto_process.sh` started, split on its `--- Automation Started/Completed/Exited With Code N ---` markers; text after the end marker is ignored, it is the dashboard's own summary). Runs are classified from `app.py`'s printed messages and exit codes in `classify_run()`, so **if you change one of those messages or exit codes, update `classify_run()` and its tests**. The per-line split is parsed from Stage 3's console output; phone numbers, emails and `/Users/<name>` paths are masked before anything from the log reaches the page. Runs of `app.py` started by hand bypass `auto_process.sh` and are not in the log.
 
 **`sms_utils.py`** reads `chat.db` via sqlite3 directly (AppleScript is unreliable on Big Sur+). On Big Sur+ some messages have a NULL `text` column and the body lives in a binary `attributedBody` blob — `_decode_attributed_body()` extracts the longest printable-ASCII run as a heuristic.
 

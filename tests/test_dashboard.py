@@ -95,7 +95,9 @@ def test_summarize_counts_and_totals():
     assert s["months"] == 4
     assert s["paid_count"] == 2
     assert s["paid_total"] == 150.0
-    assert s["attention"] == 2  # PAID_NO_ID + UNCONFIRMED
+    # A paid month without a scraped reference number is still paid (BoA
+    # showed "payment sent"); only UNCONFIRMED needs a human here.
+    assert s["attention"] == 1
 
 
 def test_money_formatting_and_fallback():
@@ -164,3 +166,270 @@ def test_main_writes_html_and_returns_zero(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "2026-05" in captured.out
     assert "Dashboard written to" in captured.out
+
+
+# --------------------------------------------------------------------------
+# Run log
+# --------------------------------------------------------------------------
+
+SAMPLE_LOG = """\
+stray line before any run
+--- Automation Started: Tue Apr  7 01:08:23 PDT 2026 ---
+No bill found for 202604. Initiating download...
+ERROR: Download failed or file not found after download attempt.
+--- Automation Started: Tue Apr  7 12:01:03 PDT 2026 ---
+Parsing bill: /Users/someone/Downloads/SummaryBill_20260407.pdf
+Bill parsed successfully.
+Apr 04, 2026: \t $241.01
+##############################
+Mudit (408)555-0101: \t$26.24
+Bilal2 (703)555-0102: \t$94.83
+##############################
+Total Bill: \t $241.01
+Elite UI Email sent successfully!
+--- Automation Completed Successfully for 202604 ---
+--- Automation Skipped: Success marker for 202604 already exists. ---
+--- Automation Started: Mon Dec  7 08:54:00 PST 2026 ---
+Pipeline crashed: Executable doesn't exist at /Users/someone/Library/Caches/x
+Sending failure alert to ['me@example.com'] (stage=pipeline_crash)...
+--- Automation Exited With Code 1: Mon Dec  7 08:55:00 PST 2026 ---
+MONTH      BILL TOTAL     SPECIAL  STATUS
+2026-12       $202.61      $90.91  ATTEMPTED - no confirmation failed
+--- Automation Started: Mon Dec  7 12:08:45 PST 2026 ---
+Could not detect 'Bill posted MM/DD/YYYY' on the page.
+Bill parsed successfully.
+Stage 6: Triggering Zelle Payment of $90.91 (live=True)...
+Error during Zelle process: Page.goto: Timeout 30000ms exceeded.
+{"status": "error", "error": "Page.goto: Timeout"}
+Sending failure alert to ['me@example.com'] (stage=zelle_send)...
+--- Automation Exited With Code 6: Mon Dec  7 12:10:00 PST 2026 ---
+--- Automation Started: Mon Dec  7 12:17:45 PST 2026 ---
+Stage 6: Triggering Zelle Payment of $90.91 (live=True)...
+Zelle send succeeded (BoA 'payment sent' banner detected; reference number not captured).
+--- Automation Completed Successfully: Mon Dec  7 12:19:00 PST 2026 ---
+--- Automation Started: Mon Dec  7 17:59:00 PST 2026 ---
+Stage 0: Bill for 2026-12 already paid at 2026-12-07T12:18:48 (id=None). Exiting.
+--- Automation Completed Successfully: Mon Dec  7 17:59:05 PST 2026 ---
+--- Automation Started: Tue Dec  8 08:54:00 PST 2026 ---
+Starting T-Mobile Local Bill Processor (stage-aware)...
+"""
+
+
+def _runs(text=SAMPLE_LOG):
+    return dashboard.parse_runs(text.splitlines(keepends=True))
+
+
+def test_parse_runs_splits_classifies_and_files_by_month():
+    runs = _runs()
+    assert [r["outcome"] for r in runs] == [
+        "download_failed", "emailed", "skipped", "crashed", "zelle_failed",
+        "paid", "already_paid", "no_result",
+    ]
+    assert [r["month"] for r in runs] == ["2026-04"] * 3 + ["2026-12"] * 5
+    assert [r["exit_code"] for r in runs] == [None, 0, 0, 1, 6, 0, 0, None]
+    # The bare 'Skipped' line is a run of its own, with no time.
+    assert runs[2]["started"] is None and runs[2]["kind"] == "idle"
+    assert runs[1]["started"] == dashboard.datetime(2026, 4, 7, 12, 1, 3)
+    assert runs[3]["alert"] == "pipeline_crash"
+    assert runs[4]["alert"] == "zelle_send"
+    assert runs[4]["parsed"] is True
+
+
+def test_parse_runs_ignores_what_follows_the_end_marker():
+    crash = _runs()[3]
+    # The dashboard summary after 'Exited With Code 1' is not part of the run.
+    assert all("BILL TOTAL" not in line for line in crash["detail"].splitlines())
+    assert crash["detail"].startswith("Executable doesn't exist at ~/Library")
+
+
+def test_run_details_mask_personal_data_and_skip_notices():
+    runs = _runs()
+    assert runs[0]["detail"].startswith("ERROR: Download failed")
+    # The 'Bill posted' notice and the JSON result line are not the error.
+    assert runs[4]["detail"] == (
+        "Error during Zelle process: Page.goto: Timeout 30000ms exceeded."
+    )
+    assert runs[5]["detail"] == "Sent $90.91, Bank of America showed 'payment sent'"
+    assert runs[6]["detail"] == ""
+    page = dashboard.render_html([], "now", runs)
+    assert "someone" not in page and "example.com" not in page
+    assert "555-01" not in page
+
+
+def test_parse_split_keeps_names_and_amounts_only():
+    split = _runs()[1]["split"]
+    assert split == {"people": {"Mudit": 26.24, "Bilal2": 94.83}, "total": 241.01}
+    assert dashboard.parse_split(["nothing here"]) is None
+
+
+def test_parse_when_variants():
+    assert dashboard._parse_when("Tue Apr  7 01:08:23 PDT 2026") == (
+        dashboard.datetime(2026, 4, 7, 1, 8, 23)
+    )
+    assert dashboard._parse_when("Tue Apr 7 01:08:23 2026") is not None
+    assert dashboard._parse_when("garbage") is None
+    assert dashboard._parse_when("Tue Foo  7 01:08:23 PDT 2026") is None
+    assert dashboard._parse_when("Tue Feb 30 01:08:23 PST 2026") is None
+    assert dashboard._parse_when(None) is None
+
+
+def test_parse_runs_with_unparseable_start_keeps_previous_month():
+    runs = _runs(
+        "--- Automation Started: Mon Dec  7 08:54:00 PST 2026 ---\n"
+        "--- Automation Completed Successfully: x ---\n"
+        "--- Automation Started: someday ---\n"
+        "--- Automation Exited With Code 9: x ---\n"
+    )
+    assert [r["month"] for r in runs] == ["2026-12", "2026-12"]
+    assert runs[0]["outcome"] == "completed"
+    assert runs[1]["outcome"] == "failed" and runs[1]["started"] is None
+
+
+def test_classify_run_branches():
+    c = dashboard.classify_run
+    assert c(["Zelle Pay was clicked but NO confirmation ID"], 6) == "unconfirmed"
+    assert c(["Zelle dry-run completed. Screenshot: x"], 0) == "dry_run"
+    assert c(["Zelle safety gate: over the cap"], 0) == "gate"
+    assert c([], 4) == "browser_unavailable"
+    assert c([], 2) == "download_failed"
+    assert c([], 3) == "parse_failed"
+    assert c([], 6) == "zelle_failed"
+    assert c(["Stage 0: ... Exiting cleanly (no MFA push required)."], 0) == "no_bill"
+    assert c(["No new bill posted yet. Exiting cleanly."], 0) == "no_bill"
+    assert c(["Another run is already processing this month"], 0) == "busy"
+    assert c(["Stage 4: Sending bill summary email..."], 0) == "emailed"
+    assert c([], 0) == "completed"
+    assert c([], None) == "no_result"
+
+
+def test_run_detail_branches():
+    d = dashboard._run_detail
+    assert d("paid", ["Zelle send succeeded. Confirmation: ABC123"]) == (
+        "Sent, reference ABC123"
+    )
+    assert "Review screen" in d("dry_run", [])
+    assert d("gate", ["Zelle safety gate: amount over cap"]) == "amount over cap"
+    assert "verify the payment" in d("unconfirmed", [])
+    assert d("no_result", ["nothing useful"]) == ""
+    long_line = "Error: " + "x" * 300
+    assert len(d("failed", [long_line])) == 140
+
+
+def test_load_runs_missing_file_is_empty(tmp_path):
+    assert dashboard.load_runs(tmp_path / "nope.log") == []
+
+
+# --------------------------------------------------------------------------
+# Months, formatting and charts
+# --------------------------------------------------------------------------
+
+def _state_dec():
+    rec = {"month": "2026-12", "parsed_total": 202.61, "special_amount": 90.91,
+           "bill_sms_date": "2026-12-07", "summary_emailed_at": "2026-12-07T12:10:01",
+           "zelle_attempted_at": "2026-12-07T12:17:47",
+           "zelle_confirmed_at": "2026-12-09T12:18:48",
+           "zelle_confirmation_id": "REF1", "zelle_reconciled_at": "x"}
+    rec["status"] = dashboard.classify(rec)
+    return rec
+
+
+def test_build_months_merges_state_and_log():
+    months = dashboard.build_months([_state_dec()], _runs())
+    assert [m["month"] for m in months] == ["2026-12", "2026-04"]
+    dec, apr = months
+    assert dec["paid"] and dec["days_to_pay"] == 2
+    assert dec["counts"] == {"fail": 2, "warn": 1, "work": 1, "idle": 1}
+    assert dec["alerts"] == 2
+    assert dec["parsed_at"] == dashboard.datetime(2026, 12, 7, 12, 8, 45)
+    # April has no state file: its total comes from the logged split.
+    assert apr["status"] == dashboard.STATUS_LOG_ONLY
+    assert apr["bill_total"] == 241.01 and apr["zelle_amount"] is None
+
+
+def test_build_months_skips_runs_without_a_month():
+    run = dict(_runs()[0], month=None)
+    assert dashboard.build_months([], [run]) == []
+
+
+def test_render_html_full_page_with_runs():
+    out = dashboard.render_html([_state_dec()], "2026-12-18T10:00:00", _runs())
+    for text in ("December 2026", "April 2026", "Apr to Dec 2026",
+                 "Paid via Zelle", "Alert emailed (zelle_send)",
+                 "paid 2 days after the bill SMS", "reference REF1",
+                 "marked paid by hand", "All 5 runs", "<svg", "data-tip=",
+                 "Mudit", "$94.83", "8 runs since Apr 7 2026"):
+        assert text in out, text
+
+
+def test_render_html_singular_and_same_day_wording():
+    rec = {"month": "2026-12", "parsed_total": 10.0, "special_amount": 5.0,
+           "bill_sms_date": "2026-12-07", "zelle_confirmed_at": "2026-12-07T12:00:00"}
+    rec["status"] = dashboard.classify(rec)
+    run = _runs()[5]
+    out = dashboard.render_html([rec], "now", [run])
+    assert "1 scheduled run " in out or "1 scheduled run<" in out
+    assert "paid the day the bill SMS arrived" in out
+
+
+def test_render_html_attention_tile_and_no_runs():
+    rec = {"month": "2026-12", "zelle_attempted_at": "x"}
+    rec["status"] = dashboard.classify(rec)
+    out = dashboard.render_html([rec], "now")
+    assert "check Bank of America" in out
+    assert "no runs in the log" in out
+    assert "No scheduled runs logged yet." in out
+    assert "automation.log (not found)" in out
+
+
+def test_charts_empty_states():
+    assert "No bill amounts" in dashboard.chart_amounts([])
+    assert "No scheduled runs" in dashboard.chart_runs([])
+    assert "No per-line charges" in dashboard._split_table([])
+
+
+def test_span_and_label_helpers():
+    assert dashboard._span("2026-11", "2027-02") == "Nov 2026 to Feb 2027"
+    assert dashboard._span("2026-04", "2026-12") == "Apr to Dec 2026"
+    assert dashboard._span("2026-12", "2026-12") == "December 2026"
+    assert dashboard._month_label("bad") == "bad"
+    assert dashboard._when(None) == "—"
+    assert dashboard._when("not a date") == "not a date"
+    assert dashboard._when("2026-12-07") == "Dec 7"
+    assert dashboard._when("2026-12-07T12:18:48") == "Dec 7, 12:18"
+    assert dashboard._to_date(None) is None
+    assert dashboard._to_date("2026-12-07T25:00") == dashboard.date(2026, 12, 7)
+    assert dashboard._to_date("junk") is None
+
+
+def test_scale_and_column_geometry():
+    assert dashboard._nice_scale(0) == (4.0, 1.0)
+    top, step = dashboard._nice_scale(241.01)
+    assert top >= 241.01 and step in (50, 100, 25)
+    assert dashboard._column(0, 10, 16, 10) == ""
+    assert dashboard._column(0, 0, 16, 100).startswith("M0.0,100.0")
+
+
+def test_render_text_with_runs():
+    txt = dashboard.render_text([], _runs())
+    assert "8 scheduled run(s) logged · 3 failed" in txt
+
+
+def test_main_reads_state_dir_and_log(tmp_path, capsys):
+    sd = tmp_path / "state"
+    sd.mkdir()
+    _write(sd, "2026-12", {"parsed_total": 202.61, "special_amount": 90.91,
+                           "zelle_confirmed_at": "2026-12-07T12:18:48"})
+    log = tmp_path / "automation.log"
+    log.write_text(SAMPLE_LOG)
+    out_html = tmp_path / "dash.html"
+
+    rc = dashboard.main([str(out_html), "--state-dir", str(sd), "--log", str(log)])
+
+    assert rc == 0
+    assert "Zelle failed" in out_html.read_text()
+    assert "8 scheduled run(s) logged" in capsys.readouterr().out
+
+
+def test_main_flag_without_value_is_an_error(capsys):
+    assert dashboard.main(["--log"]) == 2
+    assert "--log needs a path" in capsys.readouterr().out
