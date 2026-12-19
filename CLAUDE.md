@@ -49,8 +49,9 @@ python3 -m venv tmobile_env
 ./tmobile_env/bin/python download_bill.py
 ./tmobile_env/bin/python zelle_pay.py 75.00     # respects ZELLE_LIVE_SEND
 
-# Rebuild the monthly history dashboard (auto_process.sh does this after every run)
-./tmobile_env/bin/python dashboard.py            # -> dashboard.html (gitignored)
+# Publish the encrypted dashboard to gh-pages (auto_process.sh does this after every run)
+./tmobile_env/bin/python dashboard.py --publish [--force]
+./tmobile_env/bin/python dashboard.py out.html   # unencrypted local copy, for checking
 
 # Tests
 ./tmobile_env/bin/python -m pytest tests/ -v
@@ -80,7 +81,9 @@ python3 -m venv tmobile_env
 
 The downloaded bill PDF is copied to `~/.tmo_state/bills/bill_<YYYY-MM>.pdf` (`state.archive_pdf`) and `pdf_path` points there, so a cleanup of `~/Downloads` can't strand a resumed run. If the stored PDF is gone anyway, Stage 1+2 downloads it again **without** `known_posted_date` — passing it makes `download_bill` answer `not_new`, and the run would exit 0 every time without paying.
 
-**`dashboard.py`** builds `dashboard.html` from two local sources: the state files (where each month ended up) and `automation.log` (every run `auto_process.sh` started, split on its `--- Automation Started/Completed/Exited With Code N ---` markers; text after the end marker is ignored, it is the dashboard's own summary). Runs are classified from `app.py`'s printed messages and exit codes in `classify_run()`, so **if you change one of those messages or exit codes, update `classify_run()` and its tests**. The per-line split is parsed from Stage 3's console output; phone numbers, emails and `/Users/<name>` paths are masked before anything from the log reaches the page. Runs of `app.py` started by hand bypass `auto_process.sh` and are not in the log.
+**`dashboard.py`** builds the monthly history page from two local sources: the state files (where each month ended up) and `automation.log` (every run `auto_process.sh` started, split on its `--- Automation Started/Completed/Exited With Code N ---` markers; text after the end marker is ignored, it is the dashboard's own summary). Runs are classified from `app.py`'s printed messages and exit codes in `classify_run()`, so **if you change one of those messages or exit codes, update `classify_run()` and its tests**. The per-line split is parsed from Stage 3's console output; phone numbers, emails and `/Users/<name>` paths are masked before anything from the log reaches the page. Runs of `app.py` started by hand bypass `auto_process.sh` and are not in the log.
+
+The page is published to **https://bilalahamad0.github.io/tmo/**, encrypted, because the repo and the Pages site are public. `--publish` (run by `auto_process.sh` after every run) renders it, encrypts it with AES-256-GCM under a PBKDF2-SHA256 key (600k iterations) from the passphrase in the Keychain item `TMO_Dashboard_Passphrase` (or `TMO_DASHBOARD_PASSPHRASE`), and force-pushes **one commit** holding `site/index.html` (the unlock page, which decrypts with Web Crypto), `data.json` (the ciphertext), `architecture.html` and `.nojekyll` to the `gh-pages` branch, which Pages serves. It uses git plumbing, so the Mini's checkout is never touched. `~/.tmo_state/dashboard_publish.json` keeps the salt (stable, so devices that saved the key keep working) and a digest that skips the push when nothing changed. **Never publish the unencrypted page** (`dashboard.py out.html`) anywhere public: it holds the names on the plan, their charges and the Zelle payments. If you change `data.json`'s format or the key derivation, change `site/index.html` with it.
 
 **`sms_utils.py`** reads `chat.db` via sqlite3 directly (AppleScript is unreliable on Big Sur+). On Big Sur+ some messages have a NULL `text` column and the body lives in a binary `attributedBody` blob — `_decode_attributed_body()` extracts the longest printable-ASCII run as a heuristic.
 

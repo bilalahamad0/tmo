@@ -59,8 +59,9 @@ Each stage records its outcome to `~/.tmo_state/bill_<YYYY-MM>.json`. A re-run s
 | `state.py` | Atomic JSON state file at `~/.tmo_state/bill_<YYYY-MM>.json`, plus the archived bill PDF in `~/.tmo_state/bills/` |
 | `browser_setup.py` | Keeps Chromium in `~/.tmo_playwright_browsers`, reinstalls it if a cleanup deletes it, and flags a browser that can't start so the run can retry safely |
 | `security_utils.py` | macOS Keychain helpers for sensitive credentials |
-| `auto_process.sh` | Thin shell entrypoint invoked by the LaunchAgent; rebuilds the dashboard after every run |
-| `dashboard.py` | Builds `dashboard.html`, the month-by-month history: what each month ended up as (from the state files), every scheduled run and what it did (from `automation.log`), and the per-line charges. Local files only; phone numbers, emails and home paths from the log are masked |
+| `auto_process.sh` | Thin shell entrypoint invoked by the LaunchAgent; publishes the dashboard after every run |
+| `dashboard.py` | Builds the month-by-month history (what each month ended up as, from the state files; every scheduled run and what it did, from `automation.log`; the per-line charges), encrypts it and publishes it to the `gh-pages` branch for https://bilalahamad0.github.io/tmo/. Phone numbers, emails and home paths from the log are masked |
+| `site/index.html` | The page at https://bilalahamad0.github.io/tmo/: asks for the passphrase and decrypts the dashboard in the browser |
 | `com.example.tmobile_automation.plist` | LaunchAgent template (sed-substituted at install) |
 | `tests/` | Unit + feature tests (state, notify, parser, sms_utils, security, safety gate, pipeline orchestration) |
 | `pyproject.toml` | Pytest + coverage configuration (95% gate) |
@@ -176,6 +177,23 @@ Without FDA, Stage 0 will report `chat.db PERMISSION DENIED` and exit thinking n
 
 Both T-Mobile and BoA cache "trust this device" cookies in `~/.tmo_browser_profile/`. **On the first run from each, tick the "Save this device" / "Trust this device" checkbox** if it appears — subsequent runs skip MFA entirely (typically ~30 days). The Zelle script also attempts to click the trust prompt automatically.
 
+### 8. Online dashboard (one-time)
+
+After every run the Mac publishes the month-by-month history to **https://bilalahamad0.github.io/tmo/**. The repo and the site are public, so the page is encrypted on the Mac (AES-256-GCM, key derived with PBKDF2-SHA256 at 600,000 iterations) and decrypted in your browser with a passphrase that never leaves your devices. Only the ciphertext is pushed, to the `gh-pages` branch, which is replaced on every publish.
+
+1. In Terminal **on the Mac that runs the pipeline**, store the passphrase (at least 12 characters; four or more random words is a good choice, since the ciphertext is public):
+
+   ```bash
+   security add-generic-password -a "$USER" -s TMO_Dashboard_Passphrase -w
+   ```
+
+   (`TMO_DASHBOARD_PASSPHRASE` in `.env` also works.)
+2. The Mac pushes with its own GitHub access (the SSH key the repo was cloned with), and needs `cryptography` from `requirements.txt`.
+3. GitHub Pages must serve the `gh-pages` branch, folder `/` (Settings > Pages).
+4. Open the URL on any device, enter the passphrase once, and tick *Remember on this device*. The page reloads by itself when new data is published.
+
+To change the passphrase, update the Keychain item and run `./tmobile_env/bin/python dashboard.py --publish`; each device then asks for the new one.
+
 ---
 
 ## Running manually
@@ -203,9 +221,11 @@ Both T-Mobile and BoA cache "trust this device" cookies in `~/.tmo_browser_profi
 # Just Zelle subsystem (reads ZELLE_LIVE_SEND from .env)
 ./tmobile_env/bin/python zelle_pay.py 75.00
 
-# Rebuild the monthly history dashboard (also runs after every scheduled run)
-./tmobile_env/bin/python dashboard.py            # -> dashboard.html
-./tmobile_env/bin/python dashboard.py out.html --state-dir DIR --log FILE
+# Publish the dashboard now (auto_process.sh does this after every run;
+# it skips the push when nothing changed, --force pushes anyway)
+./tmobile_env/bin/python dashboard.py --publish
+# Or write an unencrypted copy to look at locally
+./tmobile_env/bin/python dashboard.py out.html [--state-dir DIR] [--log FILE]
 ```
 
 ---

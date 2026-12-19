@@ -1,33 +1,60 @@
 """Dashboard of every month's T-Mobile bill -> Zelle history.
 
-Reads two local sources and renders a self-contained HTML page (default
-<repo>/dashboard.html) plus a short text summary on stdout:
+Reads two local sources and renders a self-contained HTML page, plus a short
+text summary on stdout:
 
   * the per-bill state files (~/.tmo_state/bill_<YYYY-MM>.json): where each
     month ended up (bill total, Zelle share, email and payment times);
   * the scheduler's run log (<repo>/automation.log): every scheduled run, what
     it did, and the per-line split that Stage 3 prints.
 
-It reads local files only - no network, Keychain, chat.db or browser - so it
-is safe to run at any time; auto_process.sh runs it after every pipeline run.
 Phone numbers, email addresses and home-folder paths from the log are masked
 before anything from it reaches the page, and the per-line split keeps only
-the names and amounts.
+the names and amounts. Building the page touches no network, chat.db or
+browser, so it is safe to run at any time.
+
+Publishing (--publish, which auto_process.sh runs after every pipeline run):
+the page is encrypted with AES-256-GCM under a key derived (PBKDF2-SHA256)
+from a passphrase in the Keychain (TMO_Dashboard_Passphrase, or the
+TMO_DASHBOARD_PASSPHRASE env var), and pushed with site/index.html - the
+unlock page that decrypts it in the browser - as a single commit that
+replaces the gh-pages branch. GitHub Pages serves that branch at
+https://bilalahamad0.github.io/tmo/. Only ciphertext leaves the machine; the
+repo and the site are public, so the passphrase is the only protection.
 
 Usage:
-    python dashboard.py [output_html] [--state-dir DIR] [--log FILE]
+    python dashboard.py --publish [--force]      encrypt and push to gh-pages
+    python dashboard.py out.html                 write a local copy instead
+    python dashboard.py                          text summary only
+    (any of them) [--state-dir DIR] [--log FILE]
 """
+import base64
 import glob
+import hashlib
 import html
 import json
 import math
 import os
 import re
+import shutil
+import subprocess  # nosec B404
 import sys
+import tempfile
 from datetime import date, datetime
 
 import state as state_mod
+from security_utils import get_env_or_keychain
 
+
+PAGES_BRANCH = "gh-pages"
+PAGES_URL = "https://bilalahamad0.github.io/tmo/"
+# Where the passphrase is looked up (names, not the secret itself).
+PASSPHRASE_ENV = "TMO_DASHBOARD_PASSPHRASE"  # nosec B105
+PASSPHRASE_SERVICE = "TMO_Dashboard_Passphrase"  # nosec B105
+MIN_PASSPHRASE = 12
+PBKDF2_ITERATIONS = 600_000
+PUBLISH_STATE = "dashboard_publish.json"
+PUSH_TIMEOUT_S = 120
 
 STATUS_PAID = "PAID"
 STATUS_PAID_NO_ID = "PAID (no confirmation id)"
@@ -767,7 +794,11 @@ def _split_table(months: list) -> str:
             '</tr></thead><tbody>' + "".join(body) + "</tbody></table></div>")
 
 
-def render_html(records: list, generated_at: str, runs=None) -> str:
+def render_html(records: list, generated_at: str, runs=None,
+                published: bool = False) -> str:
+    """The dashboard page. published=True adds the controls the encrypted
+    site needs: a link to forget the passphrase, and a check every five
+    minutes that reloads the page when the Mini publishes new data."""
     runs = runs or []
     months = build_months(records, runs)
     s = summarize(records)
@@ -825,7 +856,9 @@ def render_html(records: list, generated_at: str, runs=None) -> str:
         "<h2>Charges per line</h2>",
         _split_table(months),
         '<div id="tip" role="tooltip" hidden></div>',
-        "<script>", _JS, "</script>\n</main>\n</body>\n</html>\n",
+        _PUBLISHED_FOOTER if published else "",
+        "<script>", _JS, _PUBLISHED_JS if published else "",
+        "</script>\n</main>\n</body>\n</html>\n",
     ])
 
 
@@ -849,12 +882,166 @@ def render_text(records: list, runs=None) -> str:
     return "\n".join(lines)
 
 
+# --------------------------------------------------------------------------
+# Publishing: encrypt, then replace the gh-pages branch
+# --------------------------------------------------------------------------
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def derive_key(passphrase: str, salt: bytes, iterations: int = None) -> bytes:
+    return hashlib.pbkdf2_hmac(
+        "sha256", passphrase.encode("utf-8"), salt,
+        iterations or PBKDF2_ITERATIONS, dklen=32,
+    )
+
+
+def encrypt_page(page: str, key: bytes, salt: bytes,
+                 iterations: int = None) -> dict:
+    """data.json for site/index.html: AES-256-GCM, ciphertext + tag.
+
+    `iterations` must be the count `key` was derived with: the unlock page
+    reads it from here to derive the same key from the passphrase.
+    """
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    iv = os.urandom(12)
+    ct = AESGCM(key).encrypt(iv, page.encode("utf-8"), None)
+    return {"v": 1, "kdf": "PBKDF2-SHA256",
+            "iter": iterations or PBKDF2_ITERATIONS,
+            "salt": _b64(salt), "iv": _b64(iv), "ct": _b64(ct)}
+
+
+def _publish_state_path():
+    return os.path.join(str(state_mod.STATE_DIR), PUBLISH_STATE)
+
+
+def _load_publish_state() -> dict:
+    try:
+        with open(_publish_state_path()) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_publish_state(data: dict) -> None:
+    path = _publish_state_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def _git(repo: str, *args, data: bytes = None, timeout: int = 30) -> str:
+    git = shutil.which("git") or "/usr/bin/git"
+    # Fixed argv, no shell; arguments are object ids, refs and our own text.
+    proc = subprocess.run(  # nosec B603
+        [git, "-C", repo, *args], input=data, capture_output=True,
+        timeout=timeout, check=False,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"git {args[0]} failed: {err[-500:]}")
+    return proc.stdout.decode("utf-8").strip()
+
+
+def push_site(repo: str, files: dict, branch: str = PAGES_BRANCH,
+              remote: str = "origin") -> str:
+    """Replace `branch` on `remote` with one commit holding exactly `files`.
+
+    Built with git plumbing (hash-object, mktree, commit-tree), so the
+    working tree, index and current branch of `repo` are never touched,
+    and force-pushed, so the branch never accumulates history.
+    """
+    entries = []
+    for name in sorted(files):
+        sha = _git(repo, "hash-object", "-w", "--stdin", data=files[name])
+        entries.append(f"100644 blob {sha}\t{name}\n")
+    tree = _git(repo, "mktree", data="".join(entries).encode("utf-8"))
+    commit = _git(repo, "commit-tree", tree, "-m",
+                  "Publish the encrypted tmo dashboard")
+    _git(repo, "push", "--force", "--quiet", remote,
+         f"{commit}:refs/heads/{branch}", timeout=PUSH_TIMEOUT_S)
+    return commit
+
+
+def _site_files(repo: str, data_json: bytes) -> dict:
+    with open(os.path.join(repo, "site", "index.html"), "rb") as f:
+        files = {"index.html": f.read(), "data.json": data_json,
+                 ".nojekyll": b""}
+    # Keep the README's link to the architecture diagram working.
+    arch = os.path.join(repo, "architecture.html")
+    if os.path.exists(arch):
+        with open(arch, "rb") as f:
+            files["architecture.html"] = f.read()
+    return files
+
+
+def publish(records: list, runs: list, repo: str, force: bool = False) -> int:
+    """Encrypt the dashboard and push it to gh-pages. 0 = published or
+    unchanged, 3 = not configured, 5 = push failed."""
+    passphrase = get_env_or_keychain(PASSPHRASE_ENV, PASSPHRASE_SERVICE)
+    if not passphrase:
+        print(
+            "Dashboard not published: no passphrase. On this Mac, run\n"
+            f"  security add-generic-password -a \"$USER\" -s {PASSPHRASE_SERVICE} -w"
+        )
+        return 3
+    if len(passphrase) < MIN_PASSPHRASE:
+        print(
+            f"Dashboard not published: the passphrase is shorter than "
+            f"{MIN_PASSPHRASE} characters, too weak for data anyone can download."
+        )
+        return 3
+
+    st = _load_publish_state()
+    try:
+        salt = base64.b64decode(st["salt"], validate=True)
+        if len(salt) != 16:
+            raise ValueError
+    except (KeyError, ValueError, TypeError):
+        salt = os.urandom(16)
+    key = derive_key(passphrase, salt)
+
+    # Skip the push when nothing changed: same data, unlock page, diagram
+    # and key. The timestamp is left out so a run that added nothing to the
+    # log does not republish.
+    files_probe = _site_files(repo, b"")
+    digest = hashlib.sha256()
+    digest.update(render_html(records, "", runs, published=True).encode("utf-8"))
+    for name in sorted(files_probe):
+        digest.update(name.encode("utf-8") + b"\0" + files_probe[name])
+    digest.update(hashlib.sha256(key).digest())
+    digest = digest.hexdigest()
+    if not force and st.get("digest") == digest:
+        print(f"Dashboard unchanged since {st.get('published_at')}; not republished.")
+        return 0
+
+    published_at = state_mod.now_iso()
+    page = render_html(records, published_at, runs, published=True)
+    data_json = json.dumps(encrypt_page(page, key, salt)).encode("utf-8")
+    try:
+        commit = push_site(repo, _site_files(repo, data_json))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        print(f"Dashboard not published: {e}")
+        return 5
+    _save_publish_state({"salt": _b64(salt), "digest": digest,
+                         "published_at": published_at, "commit": commit})
+    print(f"Dashboard published to {PAGES_URL} ({PAGES_BRANCH} {commit[:7]}).")
+    return 0
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     repo = os.path.dirname(os.path.abspath(__file__))
     state_dir = None
     log_path = os.path.join(repo, "automation.log")
     positional = []
+    do_publish = force = False
     i = 0
     while i < len(argv):
         if argv[i] in ("--state-dir", "--log"):
@@ -867,16 +1054,28 @@ def main(argv=None) -> int:
                 log_path = argv[i + 1]
             i += 2
             continue
-        positional.append(argv[i])
+        if argv[i] == "--publish":
+            do_publish = True
+        elif argv[i] == "--force":
+            force = True
+        else:
+            positional.append(argv[i])
         i += 1
-    out_path = positional[0] if positional else os.path.join(repo, "dashboard.html")
     records = load_transactions(state_dir)
     runs = load_runs(log_path)
-    with open(out_path, "w") as f:
-        f.write(render_html(records, state_mod.now_iso(), runs))
     print(render_text(records, runs))
-    print(f"\nDashboard written to {out_path}")
-    return 0
+    rc = 0
+    if positional:
+        with open(positional[0], "w") as f:
+            f.write(render_html(records, state_mod.now_iso(), runs))
+        print(f"\nDashboard written to {positional[0]}")
+    if do_publish:
+        # The passphrase may also be TMO_DASHBOARD_PASSPHRASE in .env.
+        from dotenv import load_dotenv
+
+        load_dotenv(os.path.join(repo, ".env"))
+        rc = publish(records, runs, repo, force=force)
+    return rc
 
 
 _CSS = """
@@ -972,10 +1171,49 @@ th { color: var(--ink-2); font-weight: 500; font-size: 12px; }
 .runs td:nth-child(2) { width: 220px; }
 .note { color: var(--ink-2); }
 .scroll { overflow-x: auto; padding: 4px 8px; }
+.pub { color: var(--ink-2); font-size: 12px; margin-top: 32px; }
+.pub a { color: inherit; }
 @media (max-width: 640px) {
+  main { padding: 20px 12px 48px; }
+  .tiles { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .tile .v { font-size: 22px; }
   .steps { grid-template-columns: repeat(2, 1fr); }
   .charts { grid-template-columns: 1fr; }
+  .month { padding: 14px 12px; }
+  .runs, .runs tbody, .runs tr, .runs td { display: block; width: auto !important; }
+  .runs thead { display: none; }
+  .runs tr { padding: 8px 0; border-bottom: 1px solid var(--grid); }
+  .runs td { border: 0; padding: 2px 0; }
 }
+"""
+
+_PUBLISHED_FOOTER = (
+    '<footer class="pub">Encrypted on the Mac mini and decrypted in this browser. '
+    '<a href="#" id="forget">Forget the passphrase on this device</a></footer>'
+)
+
+# Runs only in the published page. The unlock page (site/index.html) stores
+# the key under tmo-dashboard-key and the start of the ciphertext it showed
+# under tmo-dashboard-ct; a different ciphertext means new data.
+_PUBLISHED_JS = """
+(function () {
+  var KEY = 'tmo-dashboard-key';
+  var forget = document.getElementById('forget');
+  forget.addEventListener('click', function (e) {
+    e.preventDefault();
+    try { localStorage.removeItem(KEY); sessionStorage.removeItem(KEY); } catch (_) {}
+    location.reload();
+  });
+  setInterval(function () {
+    fetch('data.json?t=' + Date.now(), { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var seen = sessionStorage.getItem('tmo-dashboard-ct');
+        if (seen && d.ct.slice(0, 64) !== seen) location.reload();
+      })
+      .catch(function () {});
+  }, 300000);
+})();
 """
 
 _JS = """

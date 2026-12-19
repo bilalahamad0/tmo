@@ -433,3 +433,176 @@ def test_main_reads_state_dir_and_log(tmp_path, capsys):
 def test_main_flag_without_value_is_an_error(capsys):
     assert dashboard.main(["--log"]) == 2
     assert "--log needs a path" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------
+# Publishing: encryption and the gh-pages push
+# --------------------------------------------------------------------------
+
+import base64  # noqa: E402
+import subprocess  # noqa: E402
+
+import pytest  # noqa: E402
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
+
+PASS = "correct horse battery staple"
+
+
+def _decrypt(payload, passphrase):
+    key = dashboard.derive_key(
+        passphrase, base64.b64decode(payload["salt"]), payload["iter"]
+    )
+    return AESGCM(key).decrypt(
+        base64.b64decode(payload["iv"]), base64.b64decode(payload["ct"]), None
+    ).decode("utf-8")
+
+
+def _sh(*args, cwd=None):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True
+    ).stdout.decode("utf-8").strip()
+
+
+@pytest.fixture
+def pages_repo(tmp_path, state_dir, monkeypatch):
+    """A checkout with the site files and a bare 'origin' to push to."""
+    remote = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    _sh("init", "--bare", "-q", str(remote))
+    _sh("init", "-q", str(repo))
+    _sh("remote", "add", "origin", str(remote), cwd=repo)
+    _sh("config", "user.name", "Test", cwd=repo)
+    _sh("config", "user.email", "test@example.com", cwd=repo)
+    (repo / "site").mkdir()
+    (repo / "site" / "index.html").write_text("<!-- unlock page -->")
+    (repo / "architecture.html").write_text("<p>diagram</p>")
+    monkeypatch.setattr(dashboard, "PBKDF2_ITERATIONS", 1000)
+    monkeypatch.setattr(dashboard, "get_env_or_keychain", lambda *a: PASS)
+    return repo, remote
+
+
+def _published(remote, path):
+    return _sh("--git-dir", str(remote), "show", f"{dashboard.PAGES_BRANCH}:{path}")
+
+
+def test_encrypt_page_round_trip_hides_the_page():
+    salt = b"s" * 16
+    key = dashboard.derive_key(PASS, salt, 1000)
+    payload = dashboard.encrypt_page("<p>Mudit $26.24</p>", key, salt, 1000)
+    assert payload["kdf"] == "PBKDF2-SHA256" and payload["iter"] == 1000
+    assert _decrypt(payload, PASS) == "<p>Mudit $26.24</p>"
+    assert "Mudit" not in json.dumps(payload)
+    with pytest.raises(Exception):
+        _decrypt(payload, "wrong passphrase!!")
+
+
+def test_render_html_published_adds_forget_link_and_refresh():
+    out = dashboard.render_html([], "now", [], published=True)
+    assert 'id="forget"' in out and "tmo-dashboard-ct" in out
+    plain = dashboard.render_html([], "now", [])
+    assert 'id="forget"' not in plain and "tmo-dashboard-ct" not in plain
+
+
+def test_push_site_replaces_the_branch_with_one_commit(pages_repo):
+    repo, remote = pages_repo
+    first = dashboard.push_site(str(repo), {"a.txt": b"one", "b.txt": b""})
+    second = dashboard.push_site(str(repo), {"a.txt": b"two"})
+    assert first != second
+    assert _sh("--git-dir", str(remote), "rev-list", "--count",
+               dashboard.PAGES_BRANCH) == "1"
+    assert _published(remote, "a.txt") == "two"
+    with pytest.raises(subprocess.CalledProcessError):
+        _published(remote, "b.txt")
+    # The checkout itself is untouched: no commits, nothing staged.
+    assert _sh("status", "--porcelain", cwd=repo) == "?? architecture.html\n?? site/".strip()
+
+
+def test_publish_encrypts_pushes_and_skips_when_unchanged(pages_repo, capsys):
+    repo, remote = pages_repo
+    runs = _runs()
+
+    assert dashboard.publish([_state_dec()], runs, str(repo)) == 0
+    payload = json.loads(_published(remote, "data.json"))
+    page = _decrypt(payload, PASS)
+    assert "Monthly history" in page and 'id="forget"' in page
+    assert _published(remote, "index.html") == "<!-- unlock page -->"
+    assert _published(remote, "architecture.html") == "<p>diagram</p>"
+    commit = _sh("--git-dir", str(remote), "rev-parse", dashboard.PAGES_BRANCH)
+
+    st = json.loads((state_mod.STATE_DIR / dashboard.PUBLISH_STATE).read_text())
+    assert st["salt"] == payload["salt"] and st["commit"] == commit
+    assert oct(os.stat(state_mod.STATE_DIR / dashboard.PUBLISH_STATE).st_mode)[-3:] == "600"
+    assert "Dashboard published to" in capsys.readouterr().out
+
+    # Same data: no push.
+    assert dashboard.publish([_state_dec()], runs, str(repo)) == 0
+    assert "not republished" in capsys.readouterr().out
+    assert _sh("--git-dir", str(remote), "rev-parse", dashboard.PAGES_BRANCH) == commit
+
+    # --force pushes again, with the same salt so saved keys keep working.
+    assert dashboard.publish([_state_dec()], runs, str(repo), force=True) == 0
+    again = json.loads(_published(remote, "data.json"))
+    assert again["salt"] == payload["salt"] and again["iv"] != payload["iv"]
+
+    # New data (one more run) is published without --force.
+    assert dashboard.publish([_state_dec()], runs[:-1], str(repo)) == 0
+    assert "Dashboard published to" in capsys.readouterr().out
+
+
+def test_publish_replaces_a_bad_saved_salt(pages_repo):
+    repo, remote = pages_repo
+    (state_mod.STATE_DIR).mkdir(parents=True, exist_ok=True)
+    (state_mod.STATE_DIR / dashboard.PUBLISH_STATE).write_text('{"salt": "c2hvcnQ="}')
+    assert dashboard.publish([], [], str(repo)) == 0
+    salt = json.loads(_published(remote, "data.json"))["salt"]
+    assert len(base64.b64decode(salt)) == 16
+
+
+def test_publish_needs_a_strong_passphrase(pages_repo, monkeypatch, capsys):
+    repo, _ = pages_repo
+    monkeypatch.setattr(dashboard, "get_env_or_keychain", lambda *a: None)
+    assert dashboard.publish([], [], str(repo)) == 3
+    assert "security add-generic-password" in capsys.readouterr().out
+    monkeypatch.setattr(dashboard, "get_env_or_keychain", lambda *a: "short")
+    assert dashboard.publish([], [], str(repo)) == 3
+    assert "shorter than 12" in capsys.readouterr().out
+
+
+def test_publish_push_failure_keeps_no_state(pages_repo, capsys):
+    repo, _ = pages_repo
+    _sh("remote", "set-url", "origin", str(repo.parent / "missing.git"), cwd=repo)
+    assert dashboard.publish([], [], str(repo)) == 5
+    assert "Dashboard not published: git push failed" in capsys.readouterr().out
+    assert not (state_mod.STATE_DIR / dashboard.PUBLISH_STATE).exists()
+
+
+def test_publish_without_architecture_page(pages_repo):
+    repo, remote = pages_repo
+    (repo / "architecture.html").unlink()
+    assert dashboard.publish([], [], str(repo)) == 0
+    with pytest.raises(subprocess.CalledProcessError):
+        _published(remote, "architecture.html")
+
+
+def test_load_publish_state_tolerates_bad_files(state_dir):
+    assert dashboard._load_publish_state() == {}
+    state_dir.mkdir(parents=True)
+    (state_dir / dashboard.PUBLISH_STATE).write_text("[1, 2]")
+    assert dashboard._load_publish_state() == {}
+    (state_dir / dashboard.PUBLISH_STATE).write_text("not json")
+    assert dashboard._load_publish_state() == {}
+
+
+def test_main_publish_flag_and_no_local_file_by_default(tmp_path, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(dashboard, "publish",
+                        lambda records, runs, repo, force=False: calls.append(force) or 0)
+    monkeypatch.chdir(tmp_path)
+    log = tmp_path / "automation.log"
+    log.write_text(SAMPLE_LOG)
+    args = ["--state-dir", str(tmp_path), "--log", str(log)]
+
+    assert dashboard.main(args) == 0
+    assert calls == [] and not list(tmp_path.glob("*.html"))
+    assert dashboard.main(args + ["--publish", "--force"]) == 0
+    assert calls == [True]

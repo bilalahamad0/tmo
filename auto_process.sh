@@ -28,9 +28,10 @@ else
     echo "--- Automation Exited With Code $EXIT_CODE: $(date) ---" >> "$LOG_FILE"
 fi
 
-# Refresh the local monthly transactions dashboard (best-effort; runs AFTER the
-# pipeline so it never affects the run or its exit code). Keeps dashboard.html
-# current after every scheduled run with no manual step.
-"$PYTHON_PATH" -u "$REPO_DIR/dashboard.py" >> "$LOG_FILE" 2>&1 || true
+# Encrypt the monthly history dashboard and publish it to the gh-pages branch
+# (https://bilalahamad0.github.io/tmo/). Best-effort: it runs AFTER the
+# pipeline, so it never affects the run or its exit code, and it skips the
+# push when nothing changed. See dashboard.py.
+"$PYTHON_PATH" -u "$REPO_DIR/dashboard.py" --publish >> "$LOG_FILE" 2>&1 || true
 
 exit $EXIT_CODE

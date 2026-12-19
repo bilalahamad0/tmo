@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>tmo · Monthly history</title>
+<!--
+  Unlock page for the encrypted dashboard. The Mac mini renders the dashboard,
+  encrypts it (AES-256-GCM, key from PBKDF2-SHA256 of a passphrase kept in its
+  Keychain) and publishes data.json next to this file. Only the ciphertext ever
+  leaves the Mini; this page decrypts it in the browser. See dashboard.py.
+-->
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+    --ring: rgba(11,11,11,0.10); --accent: #257de0; --critical: #c8302f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+      --ring: rgba(255,255,255,0.10); --accent: #338ced; --critical: #eb6263;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+    background: var(--page); color: var(--ink);
+    font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width: min(400px, calc(100vw - 32px)); background: var(--surface);
+    border-radius: 14px; box-shadow: 0 0 0 1px var(--ring); padding: 24px; }
+  h1 { font-size: 19px; font-weight: 600; margin: 0 0 6px; }
+  p { margin: 0; }
+  .sub { color: var(--ink-2); font-size: 14px; margin-bottom: 18px; }
+  form { display: grid; gap: 10px; }
+  body:not(.ready) form { display: none; }
+  label { font-size: 13px; color: var(--ink-2); }
+  input[type=password] { font: inherit; color: inherit; background: var(--page);
+    border: 1px solid var(--ring); border-radius: 8px; padding: 10px 12px; width: 100%; }
+  input[type=password]:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .check { display: flex; align-items: center; gap: 8px; color: var(--ink); font-size: 14px; }
+  button { font: inherit; font-weight: 600; color: #fff; background: var(--accent);
+    border: 0; border-radius: 8px; padding: 10px 14px; cursor: pointer; }
+  button:disabled { opacity: 0.6; cursor: default; }
+  #msg { min-height: 1.45em; margin-top: 12px; font-size: 14px; color: var(--ink-2); }
+  #msg.bad { color: var(--critical); }
+</style>
+</head>
+<body>
+<main>
+  <h1>T-Mobile &rarr; Zelle &middot; Monthly history</h1>
+  <p class="sub">This dashboard is encrypted. Enter the passphrase set on the Mac mini.</p>
+  <form id="unlock" autocomplete="on">
+    <input type="text" name="username" value="tmo-dashboard" autocomplete="username" hidden>
+    <label for="pass">Passphrase</label>
+    <input id="pass" name="password" type="password" autocomplete="current-password" required>
+    <label class="check"><input id="remember" type="checkbox" checked> Remember on this device</label>
+    <button type="submit">Unlock</button>
+  </form>
+  <p id="msg" role="status">Loading&hellip;</p>
+</main>
+<script>
+(function () {
+  var KEY = 'tmo-dashboard-key';
+  var SEEN = 'tmo-dashboard-ct';
+  var form = document.getElementById('unlock');
+  var input = document.getElementById('pass');
+  var remember = document.getElementById('remember');
+  var button = form.querySelector('button');
+  var msg = document.getElementById('msg');
+  var data = null;
+
+  function say(text, bad) { msg.textContent = text; msg.className = bad ? 'bad' : ''; }
+  function bytes(b64) { return Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0); }); }
+  function b64(buf) {
+    var s = '', a = new Uint8Array(buf);
+    for (var i = 0; i < a.length; i++) s += String.fromCharCode(a[i]);
+    return btoa(s);
+  }
+  function stored() {
+    try { return JSON.parse(localStorage.getItem(KEY) || sessionStorage.getItem(KEY) || 'null'); }
+    catch (e) { return null; }
+  }
+  function keep(entry, persist) {
+    try { (persist ? localStorage : sessionStorage).setItem(KEY, JSON.stringify(entry)); } catch (e) {}
+  }
+  function forget() {
+    try { localStorage.removeItem(KEY); sessionStorage.removeItem(KEY); } catch (e) {}
+  }
+  function derive(pass, d) {
+    return crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveBits'])
+      .then(function (base) {
+        return crypto.subtle.deriveBits(
+          { name: 'PBKDF2', hash: 'SHA-256', salt: bytes(d.salt), iterations: d.iter }, base, 256);
+      });
+  }
+  function decrypt(raw, d) {
+    return crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt'])
+      .then(function (key) {
+        return crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(d.iv) }, key, bytes(d.ct));
+      })
+      .then(function (plain) { return new TextDecoder().decode(plain); });
+  }
+  function show(html, d) {
+    try { sessionStorage.setItem(SEEN, d.ct.slice(0, 64)); } catch (e) {}
+    document.open();
+    document.write(html);
+    document.close();
+  }
+  function ask() {
+    document.body.classList.add('ready');
+    say('');
+    input.focus();
+  }
+
+  if (!window.crypto || !crypto.subtle || !window.TextEncoder) {
+    say('This browser cannot decrypt the dashboard: it needs HTTPS and Web Crypto.', true);
+    return;
+  }
+
+  fetch('data.json?t=' + Date.now(), { cache: 'no-store' })
+    .then(function (r) {
+      if (!r.ok) throw new Error(r.status === 404 ? 'nothing has been published yet' : 'HTTP ' + r.status);
+      return r.json();
+    })
+    .then(function (d) {
+      data = d;
+      var saved = stored();
+      if (!saved || saved.salt !== d.salt) return ask();
+      return decrypt(bytes(saved.key), d)
+        .then(function (html) { show(html, d); })
+        .catch(function () { forget(); ask(); });
+    })
+    .catch(function (e) { say('Could not load the dashboard: ' + e.message + '.', true); });
+
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!data) return;
+    button.disabled = true;
+    say('Unlocking\u2026');
+    var raw;
+    derive(input.value, data)
+      .then(function (bits) { raw = bits; return decrypt(bits, data); })
+      .then(function (html) {
+        keep({ salt: data.salt, key: b64(raw) }, remember.checked);
+        show(html, data);
+      })
+      .catch(function () {
+        say('That passphrase did not unlock the dashboard.', true);
+        button.disabled = false;
+        input.select();
+      });
+  });
+})();
+</script>
+</body>
+</html>
