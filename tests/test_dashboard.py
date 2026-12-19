@@ -565,7 +565,7 @@ def test_publish_needs_a_strong_passphrase(pages_repo, monkeypatch, capsys):
     assert "security add-generic-password" in capsys.readouterr().out
     monkeypatch.setattr(dashboard, "get_env_or_keychain", lambda *a: "short")
     assert dashboard.publish([], [], str(repo)) == 3
-    assert "shorter than 12" in capsys.readouterr().out
+    assert "shorter than 11" in capsys.readouterr().out
 
 
 def test_publish_push_failure_keeps_no_state(pages_repo, capsys):

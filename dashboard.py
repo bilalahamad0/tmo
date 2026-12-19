@@ -51,7 +51,7 @@ PAGES_URL = "https://bilalahamad0.github.io/tmo/"
 # Where the passphrase is looked up (names, not the secret itself).
 PASSPHRASE_ENV = "TMO_DASHBOARD_PASSPHRASE"  # nosec B105
 PASSPHRASE_SERVICE = "TMO_Dashboard_Passphrase"  # nosec B105
-MIN_PASSPHRASE = 12
+MIN_PASSPHRASE = 11
 PBKDF2_ITERATIONS = 600_000
 PUBLISH_STATE = "dashboard_publish.json"
 PUSH_TIMEOUT_S = 120

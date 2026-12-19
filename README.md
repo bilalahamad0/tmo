@@ -181,7 +181,7 @@ Both T-Mobile and BoA cache "trust this device" cookies in `~/.tmo_browser_profi
 
 After every run the Mac publishes the month-by-month history to **https://bilalahamad0.github.io/tmo/**. The repo and the site are public, so the page is encrypted on the Mac (AES-256-GCM, key derived with PBKDF2-SHA256 at 600,000 iterations) and decrypted in your browser with a passphrase that never leaves your devices. Only the ciphertext is pushed, to the `gh-pages` branch, which is replaced on every publish.
 
-1. In Terminal **on the Mac that runs the pipeline**, store the passphrase (at least 12 characters; four or more random words is a good choice, since the ciphertext is public):
+1. In Terminal **on the Mac that runs the pipeline**, store the passphrase (at least 11 characters; longer is better, e.g. four or more random words, since the ciphertext is public):
 
    ```bash
    security add-generic-password -a "$USER" -s TMO_Dashboard_Passphrase -w
